@@ -15,8 +15,8 @@
 //!
 //! Cargo features map directly to CMake options:
 //!   `shared`           -> TRANSCRIBE_BUILD_SHARED=ON (default: static)
-//!   `dynamic-backends` -> the above + TRANSCRIBE_GGML_BACKEND_DL=ON (+ x86:
-//!                         GGML_CPU_ALL_VARIANTS=ON, TRANSCRIBE_X86_CONSERVATIVE=ON)
+//!   `dynamic-backends` -> the above + TRANSCRIBE_GGML_BACKEND_DL=ON; Linux/Windows
+//!                         x86/ARM64 use TRANSCRIBE_CPU_DISPATCH (runtime ISA selection)
 //!   `metal`            -> TRANSCRIBE_METAL=ON   (Apple targets only; no-op elsewhere)
 //!   `vulkan`           -> TRANSCRIBE_VULKAN=ON
 //!   `cuda`             -> TRANSCRIBE_CUDA=ON
@@ -156,14 +156,16 @@ fn main() {
     // Dynamic backend modules: each compute backend becomes a loadable module
     // next to libtranscribe, picked at runtime by transcribe_init_backends().
     // The root CMakeLists validates BACKEND_DL => SHARED and force-sets
-    // GGML_NATIVE=OFF, so this just flips the knobs. On x86, fan the CPU backend
-    // out into one module per ISA tier (runtime feature scoring) over the
-    // SIGILL-safe x86 floor — the same posture the Linux/Windows cpu-vulkan
-    // wheel lane ships. ALL_VARIANTS is an x86 concept; on arm a DL build is a
-    // single portable CPU module.
+    // GGML_NATIVE=OFF. Desktop targets use the portable CPU dispatch profile;
+    // ARM64 keeps an armv8-a fallback and never compiles i8mm. Apple keeps its
+    // existing CPU posture. Select by Cargo's TARGET, never by the build host.
     if dynamic_backends {
         cfg.define("TRANSCRIBE_GGML_BACKEND_DL", "ON");
-        if is_x86 {
+        if matches!(target_os.as_str(), "linux" | "windows")
+            && matches!(target_arch.as_str(), "x86_64" | "aarch64")
+        {
+            cfg.define("TRANSCRIBE_CPU_DISPATCH", "ON");
+        } else if is_x86 {
             cfg.define("GGML_CPU_ALL_VARIANTS", "ON");
             cfg.define("TRANSCRIBE_X86_CONSERVATIVE", "ON");
         }

@@ -83,6 +83,9 @@ add_test(
         -DTRANSCRIBE_SOURCE_DIR=${PROJECT_SOURCE_DIR}
         -P ${CMAKE_CURRENT_SOURCE_DIR}/check_extension_umbrella.cmake)
 
+add_test(NAME transcribe_cpu_dispatch_policy
+    COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/cpu_dispatch_policy.cmake)
+
 # -----------------------------------------------------------------------------
 # Shared-library build: only the public-ABI smoke is meaningful
 # -----------------------------------------------------------------------------

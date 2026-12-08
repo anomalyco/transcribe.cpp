@@ -155,6 +155,8 @@ option(TRANSCRIBE_USE_SYSTEM_BLAS "Link non-Apple system BLAS for the host decod
 # Vulkan loader/driver. The host loads the module directory once via
 # transcribe_init_backends(). Requires TRANSCRIBE_BUILD_SHARED=ON.
 option(TRANSCRIBE_GGML_BACKEND_DL "Build ggml backends as loadable modules" OFF)
+option(TRANSCRIBE_CPU_DISPATCH
+    "Build portable desktop CPU modules (x86-64-v3/AVX-VNNI or armv8-a/DOTPROD+FP16, no i8mm)" OFF)
 
 # Conservative x86 floor: default GGML_NATIVE plus EVERY x86 SIMD tier to
 # OFF so the one binary runs on baseline x86-64 without SIGILL. This is the
@@ -448,6 +450,7 @@ if(WIN32)
 endif()
 
 # ggml's CMake declares its own warning flags; let it.
+include(cmake/transcribe-cpu-dispatch.cmake)
 add_subdirectory(ggml)
 
 # -----------------------------------------------------------------------------
