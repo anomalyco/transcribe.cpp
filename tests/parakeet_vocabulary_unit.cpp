@@ -3,7 +3,11 @@
 // acoustic scoring needs a model and is covered by the real-model eval.
 
 #include "arch/parakeet/vocabulary.h"
+#include "gguf.h"
+#include "transcribe-tokenizer.h"
+#include "transcribe/parakeet.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -83,6 +87,61 @@ bool has(const std::vector<pv::VocabularyCandidate> & cs, int first, int end, in
 }  // namespace
 
 int main() {
+    {
+        // Exercise compilation, not just the constant: terms 65..128 must
+        // remain addressable by both the trie and sounds-like owner mapping.
+        gguf_context * meta     = gguf_init_empty();
+        const char *   pieces[] = {
+            "<unk>", "\xE2\x96\x81", "t", "e", "r", "m", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
+        };
+        gguf_set_val_str(meta, "tokenizer.ggml.model", "bpe");
+        gguf_set_arr_str(meta, "tokenizer.ggml.tokens", pieces, 16);
+        gguf_set_val_u32(meta, "tokenizer.ggml.unknown_token_id", 0);
+        transcribe::Tokenizer tok;
+        check(tok.load(meta) == TRANSCRIBE_OK, "synthetic vocabulary tokenizer loads");
+        gguf_free(meta);
+
+        std::vector<std::string> terms;
+        for (int i = 0; i < 129; ++i) {
+            terms.push_back("term" + std::to_string(i));
+        }
+        std::vector<const char *> ptrs;
+        for (const auto & term : terms) {
+            ptrs.push_back(term.c_str());
+        }
+        transcribe_run_params params;
+        transcribe_run_params_init(&params);
+        params.vocabulary                           = ptrs.data();
+        const char *                       spelling = "terminal";
+        const int32_t                      owner    = 127;
+        transcribe_parakeet_vocabulary_ext ext;
+        transcribe_parakeet_vocabulary_ext_init(&ext);
+        ext.n_sounds_like    = 1;
+        ext.sounds_like      = &spelling;
+        ext.sounds_like_term = &owner;
+        params.family        = &ext.ext;
+        for (int count : { 100, 128, 129 }) {
+            params.n_vocabulary = count;
+            pv::VocabularyBias compiled;
+            check(pv::compile_vocabulary(tok, &params, compiled) == TRANSCRIBE_OK, "large vocabulary compiles");
+            const int expected = std::min(count, 128);
+            check(static_cast<int>(compiled.terms.size()) == expected, "all accepted terms survive the cap");
+            if (static_cast<int>(compiled.terms.size()) != expected) {
+                continue;
+            }
+            check(compiled.terms.back().text == terms[static_cast<size_t>(expected - 1)], "priority order survives");
+            int node = 0;
+            for (int id : compiled.terms.back().ids) {
+                node = compiled.tree.child(node, id);
+            }
+            check(node >= 0 && compiled.tree.nodes[static_cast<size_t>(node)].term == expected - 1,
+                  "last accepted term is reachable in the trie");
+            if (count >= 128) {
+                check(compiled.spellings.size() == 1 && compiled.spellings[0].term == 127,
+                      "sounds-like owner 127 survives compilation");
+            }
+        }
+    }
     check(pv::vocabulary_letters("Open-Code!") == "opencode", "letters drop case and punctuation");
     check(pv::vocabulary_skeleton("abattoir") == "*ptr", "abattoir skeleton");
     check(pv::vocabulary_skeleton("abatwar") == "*ptr", "a bat war skeleton");
