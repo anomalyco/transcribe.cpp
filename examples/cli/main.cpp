@@ -8,6 +8,7 @@
 #include "cli.h"
 #include "wav.h"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cstdio>
@@ -745,6 +746,13 @@ int main(int argc, char ** argv) {
             return EXIT_FAILURE;
         }
         output = &output_file;
+    }
+
+    if (!args.model_path.empty()) {
+        if (const transcribe_status st = transcribe_init_backends_default(); st != TRANSCRIBE_OK) {
+            std::fprintf(stderr, "error: transcribe_init_backends_default failed (%s)\n", transcribe_status_string(st));
+            return EXIT_FAILURE;
+        }
     }
 
     if (!args.batch_file.empty()) {
