@@ -2999,7 +2999,14 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
     // last_k/last_v (channel_out is null); the recompute path rotates
     // last_channel. The time (conv) cache rotates in both. An unallocated
     // cache_out here is a builder bug.
-    const bool kv_mode = !cache_io.k_out.empty();
+    const bool           kv_mode = !cache_io.k_out.empty();
+    // Queue rotations on the primary backend's stream and synchronize once:
+    // ggml_backend_tensor_copy synchronizes after every copy on GPU backends,
+    // which would otherwise force 48-72 stream syncs per emitted chunk.
+    const ggml_backend_t rot_be  = pm->plan.primary;
+    auto                 rotate  = [rot_be](ggml_tensor * src, ggml_tensor * dst) {
+        ggml_backend_tensor_copy_async(rot_be, rot_be, src, dst);
+    };
     for (int i = 0; i < n_layers; ++i) {
         ggml_tensor * ch      = cache_io.channel_out[i];
         ggml_tensor * tm      = cache_io.time_out[i];
@@ -3016,13 +3023,14 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
             return TRANSCRIBE_ERR_BACKEND;
         }
         if (kv_mode) {
-            ggml_backend_tensor_copy(ko, pc->stream_caches.last_k[i]);
-            ggml_backend_tensor_copy(vo, pc->stream_caches.last_v[i]);
+            rotate(ko, pc->stream_caches.last_k[i]);
+            rotate(vo, pc->stream_caches.last_v[i]);
         } else {
-            ggml_backend_tensor_copy(ch, pc->stream_caches.last_channel[i]);
+            rotate(ch, pc->stream_caches.last_channel[i]);
         }
-        ggml_backend_tensor_copy(tm, pc->stream_caches.last_time[i]);
+        rotate(tm, pc->stream_caches.last_time[i]);
     }
+    ggml_backend_synchronize(rot_be);
     pc->stream_caches.channel_len = std::min(T_cache, pc->stream_caches.channel_len + T_q_new);
 
     // Refill the rel-pos projection memo on geometry change. Must come
@@ -3959,8 +3967,23 @@ transcribe_status stream_feed(transcribe_session *       session,
     const int64_t t_mel_start  = ggml_time_us();
     int           mel_n_mels   = 0;
     int           mel_n_frames = 0;
-    if (const transcribe_status mst = pm->mel->compute(pc->stream_pcm_buffer.data(), pc->stream_pcm_buffer.size(),
-                                                       pc->mel_buf, mel_n_mels, mel_n_frames, pc->n_threads);
+
+    // Skip the mel outright on feeds that cannot emit a chunk: n_frames_for()
+    // is an exact upper bound on compute()'s frame count, so when even that
+    // bound falls short of chunk_advance + right_edge_margin, the emit loop
+    // below would break on its first check and discard the entire mel.
+    const int margin_hops = (pm->hparams.fe_n_fft / 2 + pm->hparams.fe_hop_length - 1) / pm->hparams.fe_hop_length;
+    const int advance_needed =
+        pc->stream_caches.is_first_chunk ? pc->stream_caches.chunk_size_first : pc->stream_caches.chunk_size_subsequent;
+    const int64_t avail_upper = pc->stream_caches.pcm_start_sample / pm->hparams.fe_hop_length +
+                                static_cast<int64_t>(pm->mel->n_frames_for(pc->stream_pcm_buffer.size()));
+    const bool    mel_needed =
+        (avail_upper - pc->stream_caches.mel_frames_consumed) >= static_cast<int64_t>(advance_needed) + margin_hops;
+
+    if (const transcribe_status mst = mel_needed ?
+                                          pm->mel->compute(pc->stream_pcm_buffer.data(), pc->stream_pcm_buffer.size(),
+                                                           pc->mel_buf, mel_n_mels, mel_n_frames, pc->n_threads) :
+                                          TRANSCRIBE_OK;
         mst != TRANSCRIBE_OK) {
         // For very short buffers compute returns INVALID_ARG — "not
         // enough audio yet", a no-op feed, not a fatal error.
@@ -3982,13 +4005,10 @@ transcribe_status stream_feed(transcribe_session *       session,
     // chunk_size_first new frames, no prepend, drop_extra=0. Subsequent:
     // chunk_size_subsequent new + pre_encode_cache_size prepend,
     // drop_extra=drop_extra_subsequent.
-    const int     pre_encode_cache_size = pm->hparams.enc_stream_pre_encode_cache_size > 0 ?
-                                              pm->hparams.enc_stream_pre_encode_cache_size :
-                                              pm->hparams.enc_subsampling_factor + 1;
     // pcm_start_frame is the absolute mel-frame index of buffer-relative
     // frame 0. Hop-aligned trim keeps this an integer.
-    const int     hop                   = pm->hparams.fe_hop_length;
-    const int64_t pcm_start_frame       = pc->stream_caches.pcm_start_sample / hop;
+    const int     hop             = pm->hparams.fe_hop_length;
+    const int64_t pcm_start_frame = pc->stream_caches.pcm_start_sample / hop;
     while (true) {
         if (pc->poll_abort()) {
             return TRANSCRIBE_ERR_ABORTED;
@@ -4043,7 +4063,6 @@ transcribe_status stream_feed(transcribe_session *       session,
         // Flip is_first_chunk before the emit (the emit uses the params
         // we already extracted).
         pc->stream_caches.is_first_chunk = false;
-        (void) pre_encode_cache_size;
 
         const int64_t t_enc_start = ggml_time_us();
         if (const transcribe_status st = emit_streaming_chunk(pc, pm, chunk.data(), mel_fed, drop_extra, chunk_advance);
