@@ -853,7 +853,8 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
                                                    static_cast<size_t>(h) * q_v->nb[2]);
             ggml_tensor * head_mask = ggml_mul_mat(ctx, p_h, q_v_h);
             head_mask               = shifted_view(head_mask, 1);
-            head_mask               = ggml_cont(ctx, head_mask);
+            // SCALE accepts contiguous rows and materializes its output;
+            // copying the skewed view first only adds a full mask pass.
             head_mask               = ggml_scale(ctx, head_mask, scale);
             head_mask               = ggml_cast(ctx, head_mask, GGML_TYPE_F16);
             matrix_bd = matrix_bd == nullptr ? head_mask : ggml_concat(ctx, matrix_bd, head_mask, /*dim=*/2);
@@ -894,11 +895,8 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
         }
 
         matrix_bd = shifted_view(matrix_bd, n_head);
-        // The manual path accepts contiguous rows. Flash needs a fully
-        // contiguous mask before scaling and narrowing it below.
-        if (flash) {
-            matrix_bd = ggml_cont(ctx, matrix_bd);
-        }
+        // SCALE below accepts this row-contiguous view and produces the
+        // contiguous mask required by flash attention.
 
         // Chunked and key-padding masks broadcast over heads and queries.
         if (is_chunked && params.attn_chunked_mask != nullptr) {
