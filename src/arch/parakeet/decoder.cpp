@@ -291,14 +291,15 @@ bool build_pred_weights(HostPredictor & p) {
 namespace {
 
 struct JointGraph {
-    ggml_context *        ctx     = nullptr;
-    ggml_backend_t        backend = nullptr;  // BORROWED (PredGraph's); NOT freed here
-    ggml_backend_buffer_t buf     = nullptr;
-    ggml_cgraph *         graph   = nullptr;
-    ggml_tensor *         pred_in = nullptr;  // [pred_hidden] fp32 input (decoder out)
-    ggml_tensor *         enc_in  = nullptr;  // [joint_h] fp32 input (enc_proj frame)
-    ggml_tensor *         logits  = nullptr;  // [joint_n] fp32 output
-    bool                  ready   = false;
+    ggml_context *        ctx       = nullptr;
+    ggml_backend_t        backend   = nullptr;  // BORROWED (PredGraph's); NOT freed here
+    ggml_backend_buffer_t buf       = nullptr;
+    ggml_cgraph *         graph     = nullptr;
+    ggml_tensor *         pred_in   = nullptr;  // [joint_h] if projected else [pred_hidden]
+    ggml_tensor *         enc_in    = nullptr;  // [joint_h, batch] fp32 input
+    ggml_tensor *         logits    = nullptr;  // [joint_n, batch] fp32 output
+    bool                  projected = false;
+    bool                  ready     = false;
 
     JointGraph() = default;
 
@@ -316,18 +317,28 @@ struct JointGraph {
     JointGraph & operator=(const JointGraph &) = delete;
 };
 
-// Build the full joint graph on the shared `backend` (PredGraph's pool).
-// Returns false if the resident weights are absent or any ggml step
-// fails (→ hard decode error).
-bool build_joint_graph(JointGraph & g, const HostJoint & j, ggml_backend_t backend) {
-    if (backend == nullptr) {
+// Build the joint graph on the shared `backend` (PredGraph's pool).
+// When `projected` is true (batched RNN-T), `pred_in` is the pre-projected
+// [joint_h] vector cached in PredGraph across speculative frames; when false
+// (B=1 TDT/large-vocab, where duration jumps make ~95% of steps emit tokens),
+// `pred_in` is the raw [pred_hidden] LSTM hidden state projected here.
+bool build_joint_graph(JointGraph &      g,
+                       const HostJoint & j,
+                       ggml_backend_t    backend,
+                       int               batch_size = 1,
+                       bool              projected  = false) {
+    if (backend == nullptr || batch_size < 1) {
         return false;
     }
-    if (!j.w_ready || j.gw_w == nullptr || j.gw_b == nullptr || j.g_pred_w == nullptr || j.g_pred_b == nullptr) {
+    if (!j.w_ready || j.gw_w == nullptr || j.gw_b == nullptr) {
+        return false;
+    }
+    if (!projected && (j.g_pred_w == nullptr || j.g_pred_b == nullptr)) {
         return false;
     }
 
-    g.backend = backend;  // borrowed
+    g.backend   = backend;  // borrowed
+    g.projected = projected;
 
     auto fail = [&]() -> bool {
         if (g.buf != nullptr) {
@@ -355,15 +366,15 @@ bool build_joint_graph(JointGraph & g, const HostJoint & j, ggml_backend_t backe
         return fail();
     }
 
-    g.pred_in = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, j.pred_hidden);
+    g.pred_in = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, projected ? j.joint_h : j.pred_hidden);
     ggml_set_input(g.pred_in);
-    g.enc_in = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, j.joint_h);
+    g.enc_in = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, j.joint_h, batch_size);
     ggml_set_input(g.enc_in);
 
-    // pred_proj = pred_w @ pred_in + pred_b   [joint_h]
-    ggml_tensor * pred_proj = ggml_add(g.ctx, ggml_mul_mat(g.ctx, j.g_pred_w, g.pred_in), j.g_pred_b);
-    // summed = enc_proj + pred_proj           [joint_h]
-    ggml_tensor * summed    = ggml_add(g.ctx, g.enc_in, pred_proj);
+    ggml_tensor * pred_proj =
+        projected ? g.pred_in : ggml_add(g.ctx, ggml_mul_mat(g.ctx, j.g_pred_w, g.pred_in), j.g_pred_b);
+    // summed = enc_proj + pred_proj           [joint_h, batch_size]
+    ggml_tensor * summed = ggml_add(g.ctx, g.enc_in, pred_proj);
     // activation — loader allow-list guarantees exactly one of relu/sigmoid/tanh.
     ggml_tensor * activated;
     if (j.activation == "relu") {
@@ -425,14 +436,15 @@ struct PredGraph {
     ggml_backend_buffer_t      buf     = nullptr;
     ggml_cgraph *              graph   = nullptr;
     ggml_threadpool_t          tp      = nullptr;
-    ggml_tensor *              x       = nullptr;  // [H] input embedding
-    std::vector<ggml_tensor *> ph;                 // [H] prev hidden per layer (input)
-    std::vector<ggml_tensor *> pc;                 // [H] prev cell   per layer (input)
-    std::vector<ggml_tensor *> nh;                 // [H] new  hidden per layer (output)
-    std::vector<ggml_tensor *> nc;                 // [H] new  cell   per layer (output)
-    int                        H     = 0;
-    int                        L     = 0;
-    bool                       ready = false;
+    ggml_tensor *              x       = nullptr;    // [H] input embedding
+    std::vector<ggml_tensor *> ph;                   // [H] prev hidden per layer (input)
+    std::vector<ggml_tensor *> pc;                   // [H] prev cell   per layer (input)
+    std::vector<ggml_tensor *> nh;                   // [H] new  hidden per layer (output)
+    std::vector<ggml_tensor *> nc;                   // [H] new  cell   per layer (output)
+    ggml_tensor *              projected = nullptr;  // optional [joint_h] predictor projection
+    int                        H         = 0;
+    int                        L         = 0;
+    bool                       ready     = false;
 
     PredGraph() = default;
 
@@ -456,8 +468,11 @@ struct PredGraph {
 // Build the per-call LSTM graph around the resident p.lstm[*].g_Wx/g_Wh/g_b.
 // Returns false if the resident weights are absent or any ggml step fails
 // (→ hard decode error). n_threads is the resolved (>0) thread count.
-bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
+bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads, const HostJoint * joint = nullptr) {
     if (!p.lstm_ready) {
+        return false;
+    }
+    if (joint != nullptr && (!joint->w_ready || joint->g_pred_w == nullptr || joint->g_pred_b == nullptr)) {
         return false;
     }
     const int H = p.pred_hidden;
@@ -481,9 +496,10 @@ bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
             safe_backend_free(g.backend);
             g.backend = nullptr;
         }
-        g.x     = nullptr;
-        g.graph = nullptr;
-        g.ready = false;
+        g.x         = nullptr;
+        g.projected = nullptr;
+        g.graph     = nullptr;
+        g.ready     = false;
         g.ph.clear();
         g.pc.clear();
         g.nh.clear();
@@ -570,6 +586,11 @@ bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
         in = g.nh[l];
     }
 
+    if (joint != nullptr) {
+        g.projected = ggml_add(g.ctx, ggml_mul_mat(g.ctx, joint->g_pred_w, in), joint->g_pred_b);
+        ggml_set_output(g.projected);
+    }
+
     g.buf = ggml_backend_alloc_ctx_tensors(g.ctx, g.backend);
     if (g.buf == nullptr) {
         return fail();
@@ -579,6 +600,9 @@ bool build_pred_graph(PredGraph & g, const HostPredictor & p, int n_threads) {
     for (int l = 0; l < L; ++l) {
         ggml_build_forward_expand(g.graph, g.nh[l]);
         ggml_build_forward_expand(g.graph, g.nc[l]);
+    }
+    if (g.projected != nullptr) {
+        ggml_build_forward_expand(g.graph, g.projected);
     }
     g.ready = true;
     return true;
@@ -815,15 +839,18 @@ const float * predictor_step_ggml(const HostPredictor & predictor,
     }
 
     // Embed lookup (or start-state zeros).
+    const size_t  hb    = static_cast<size_t>(H) * sizeof(float);
+    const float * x_src = nullptr;
     if (last_token < 0) {
         std::fill_n(scratch_x.data(), H, 0.0f);
+        x_src = scratch_x.data();
     } else {
-        const size_t row_off = static_cast<size_t>(last_token) * static_cast<size_t>(H);
-        std::memcpy(scratch_x.data(), predictor.embed_w.data() + row_off, static_cast<size_t>(H) * sizeof(float));
+        x_src = predictor.embed_w.data() + static_cast<size_t>(last_token) * static_cast<size_t>(H);
+        if (transcribe::debug::enabled()) {
+            std::memcpy(scratch_x.data(), x_src, hb);
+        }
     }
-
-    const size_t hb = static_cast<size_t>(H) * sizeof(float);
-    ggml_backend_tensor_set(g.x, scratch_x.data(), 0, hb);
+    ggml_backend_tensor_set(g.x, x_src, 0, hb);
     for (int l = 0; l < g.L; ++l) {
         ggml_backend_tensor_set(g.ph[l], prev_state.h[static_cast<size_t>(l)].data(), 0, hb);
         ggml_backend_tensor_set(g.pc[l], prev_state.c[static_cast<size_t>(l)].data(), 0, hb);
@@ -841,36 +868,7 @@ const float * predictor_step_ggml(const HostPredictor & predictor,
     return new_state.h.back().data();
 }
 
-// Run the joint network for one decode step.
-//
-// `enc_proj` is the precomputed encoder projection for this frame
-// (enc_w @ enc_frame + enc_b, joint_h floats); the caller batches all
-// T_enc projections via one GEMM (precompute_enc_proj_ggml) before the
-// loop. The graph computes:
-//   pred_proj = pred_w @ pred_state + pred_b     [joint_h]
-//   summed    = enc_proj + pred_proj             [joint_h]
-//   activated = activation(summed)               [joint_h]
-//   logits    = out_w @ activated   + out_b      [joint_n]
-// Activation is one of {relu, sigmoid, tanh} (loader allow-list). Returns
-// false if the graph compute fails.
-bool joint_step(const HostJoint &    j,
-                const JointGraph &   g,
-                const float *        enc_proj,
-                const float *        pred_state,
-                std::vector<float> & out_logits) {
-    if (static_cast<int>(out_logits.size()) < j.joint_n) {
-        out_logits.resize(static_cast<size_t>(j.joint_n));
-    }
-
-    // Full joint on the shared decoder pool, one graph, one dispatch.
-    ggml_backend_tensor_set(g.pred_in, pred_state, 0, static_cast<size_t>(j.pred_hidden) * sizeof(float));
-    ggml_backend_tensor_set(g.enc_in, enc_proj, 0, static_cast<size_t>(j.joint_h) * sizeof(float));
-    if (const ggml_status gs = ggml_backend_graph_compute(g.backend, g.graph); gs != GGML_STATUS_SUCCESS) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: joint compute failed (%d)", static_cast<int>(gs));
-        return false;
-    }
-    ggml_backend_tensor_get(g.logits, out_logits.data(), 0, static_cast<size_t>(j.joint_n) * sizeof(float));
-
+void normalize_joint_dump(const HostJoint & j, float * out_logits) {
     // log_softmax over the full joint output matches NeMo's CPU-inference
     // representation of joint_after_projection. It is a uniform per-row
     // shift, so it leaves token/duration argmax AND token_confidence
@@ -894,8 +892,68 @@ bool joint_step(const HostJoint &    j,
             out_logits[i] -= log_sum;
         }
     }
-    return true;
 }
+
+// Speculate across consecutive encoder frames while the predictor is unchanged.
+// A token invalidates every remaining lane; blanks can reuse any covered frame,
+// including TDT duration jumps. The caller still owns every state/budget advance.
+struct GreedyJoint {
+    // Large vocabularies and multi-frame TDT jumps make discarded speculative
+    // logits costlier than the saved dispatches; project inside JointGraph and
+    // evaluate one joint column per dispatch.
+    explicit GreedyJoint(int joint_n, bool short_hops = true) :
+        batch_size(joint_n <= 2048 && short_hops ? 4 : 1),
+        cached(static_cast<size_t>(batch_size) * static_cast<size_t>(joint_n)) {}
+
+    const int          batch_size;
+    int                first      = 0;
+    int                end        = 0;
+    int                dispatches = 0;
+    std::vector<float> cached;
+
+    const float * step(const HostJoint &          j,
+                       JointGraph &               graph,
+                       const PredGraph &          pred,
+                       const float *              pred_state,
+                       const std::vector<float> & enc,
+                       int                        frame,
+                       int                        frames,
+                       bool                       predictor_changed) {
+        if (predictor_changed) {
+            if (graph.projected) {
+                ggml_backend_tensor_copy(pred.projected, graph.pred_in);
+            } else {
+                ggml_backend_tensor_set(graph.pred_in, pred_state, 0,
+                                        static_cast<size_t>(j.pred_hidden) * sizeof(float));
+            }
+            end = 0;
+        }
+        if (frame < first || frame >= end) {
+            first                  = frame;
+            end                    = std::min(frames, frame + batch_size);
+            const size_t row_bytes = static_cast<size_t>(j.joint_h) * sizeof(float);
+            ggml_backend_tensor_set(graph.enc_in, enc.data() + static_cast<size_t>(frame) * j.joint_h, 0,
+                                    static_cast<size_t>(end - first) * row_bytes);
+            // Fixed-width graph: pad the tail with the final valid frame. These
+            // lanes are never consumed, and cannot read beyond the encoder.
+            for (int lane = end - first; lane < batch_size; ++lane) {
+                ggml_backend_tensor_set(graph.enc_in, enc.data() + static_cast<size_t>(end - 1) * j.joint_h,
+                                        static_cast<size_t>(lane) * row_bytes, row_bytes);
+            }
+            if (const ggml_status gs = ggml_backend_graph_compute(graph.backend, graph.graph);
+                gs != GGML_STATUS_SUCCESS) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: joint compute failed (%d)",
+                        static_cast<int>(gs));
+                return nullptr;
+            }
+            ++dispatches;
+            ggml_backend_tensor_get(graph.logits, cached.data(), 0, cached.size() * sizeof(float));
+        }
+        float * row = cached.data() + static_cast<size_t>(frame - first) * j.joint_n;
+        normalize_joint_dump(j, row);
+        return row;
+    }
+};
 
 // Compute the per-utterance encoder projection out[T, joint_h] =
 // enc_out[T, d_enc] @ enc_w^T + enc_b as a single GEMM on `backend`
@@ -1048,11 +1106,14 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
     // declared first so it is destroyed LAST (jg's buffer lives on pg's
     // backend). Built per decode call, reentrant. A build failure is a
     // hard decode error.
-    PredGraph  pg;
-    JointGraph jg;
-    build_pred_graph(pg, w.predictor, nt);
+    PredGraph   pg;
+    JointGraph  jg;
+    GreedyJoint joint(w.joint.joint_n, std::all_of(w.tdt_durations.begin(), w.tdt_durations.end(),
+                                                   [](int duration) { return duration <= 1; }));
+    const bool  cache_pred_proj = joint.batch_size > 1;
+    build_pred_graph(pg, w.predictor, nt, cache_pred_proj ? &w.joint : nullptr);
     if (pg.ready) {
-        build_joint_graph(jg, w.joint, pg.backend);
+        build_joint_graph(jg, w.joint, pg.backend, joint.batch_size, cache_pred_proj);
     }
     if (!pg.ready || !jg.ready) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: ggml decode graph build failed");
@@ -1071,7 +1132,6 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
 
     // Precompute encoder projections for all T_enc frames (decode-state
     // independent; one sgemm before the loop). See precompute_enc_proj_ggml.
-    const int          joint_h = w.joint.joint_h;
     std::vector<float> enc_proj_all;
     const int64_t      t_enc_proj_start = ggml_time_us();
     if (!precompute_enc_proj_ggml(w.joint, pg.backend, enc_out, T_enc, d_enc, enc_proj_all)) {
@@ -1083,7 +1143,6 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
     // Per-call scratch reused across every decode step.
     std::vector<float> scratch_x;
     std::vector<float> scratch_probs;
-    std::vector<float> logits;
 
     int last_token  = -1;  // sentinel: no previous token (start state)
     int step        = 0;
@@ -1109,8 +1168,9 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
         ++iter;
 
         // ----- Predictor (one LSTM step) -----
-        const int64_t t0 = ggml_time_us();
-        const float * decoder_out;
+        const int64_t t0                = ggml_time_us();
+        const bool    predictor_changed = predictor_dirty;
+        const float * decoder_out       = nullptr;
         if (predictor_dirty) {
             decoder_out = predictor_step_ggml(w.predictor, pg, last_token, state, next_state, scratch_x);
             if (decoder_out == nullptr) {
@@ -1123,8 +1183,9 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
         const int64_t t1 = ggml_time_us();
 
         // ----- Joint (using precomputed encoder projection) -----
-        const float * enc_proj = enc_proj_all.data() + static_cast<size_t>(step) * static_cast<size_t>(joint_h);
-        if (!joint_step(w.joint, jg, enc_proj, decoder_out, logits)) {
+        const float * token_logits =
+            joint.step(w.joint, jg, pg, decoder_out, enc_proj_all, step, T_enc, predictor_changed);
+        if (token_logits == nullptr) {
             return TRANSCRIBE_ERR_BACKEND;
         }
         const int64_t t2 = ggml_time_us();
@@ -1132,8 +1193,7 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
         t_joint_us += t2 - t1;
 
         // ----- Argmax (token + duration) -----
-        const float * token_logits    = logits.data();
-        const float * duration_logits = logits.data() + n_token_cls;
+        const float * duration_logits = token_logits + n_token_cls;
 
         const int pred_token = argmax_range(token_logits, n_token_cls);
         const int decision   = argmax_range(duration_logits, n_dur);
@@ -1157,7 +1217,7 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
             }
 
             const long long s_n = w.joint.joint_n;
-            transcribe::debug::dump_host_f32("dec.joint.0", logits.data(), s_n, &s_n, 1, "decoder.joint");
+            transcribe::debug::dump_host_f32("dec.joint.0", token_logits, s_n, &s_n, 1, "decoder.joint");
         }
 
         // ----- TDT emit + state advance -----
@@ -1229,6 +1289,7 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
                 max_iters);
         return TRANSCRIBE_ERR_BACKEND;
     }
+    log_msg(TRANSCRIBE_LOG_LEVEL_DEBUG, "decoder: joint dispatches=%d batch=%d", joint.dispatches, joint.batch_size);
     if (capture != nullptr) {
         capture->enc_proj             = std::move(enc_proj_all);
         capture->enc_proj_first_frame = 0;
@@ -1285,11 +1346,13 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
     const int blank_id    = w.blank_id;
 
     // Per-call decode graphs (see decode_tdt_greedy for the lifecycle).
-    PredGraph  pg;
-    JointGraph jg;
-    build_pred_graph(pg, w.predictor, nt);
+    PredGraph   pg;
+    JointGraph  jg;
+    GreedyJoint joint(w.joint.joint_n);
+    const bool  cache_pred_proj = joint.batch_size > 1;
+    build_pred_graph(pg, w.predictor, nt, cache_pred_proj ? &w.joint : nullptr);
     if (pg.ready) {
-        build_joint_graph(jg, w.joint, pg.backend);
+        build_joint_graph(jg, w.joint, pg.backend, joint.batch_size, cache_pred_proj);
     }
     if (!pg.ready || !jg.ready) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: ggml decode graph build failed");
@@ -1302,7 +1365,6 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
     next_state.reset(n_layers, H);
 
     // Precompute encoder projections for all T_enc frames (same as TDT).
-    const int          joint_h = w.joint.joint_h;
     std::vector<float> enc_proj_all;
     const int64_t      t_enc_proj_start = ggml_time_us();
     if (!precompute_enc_proj_ggml(w.joint, pg.backend, enc_out, T_enc, d_enc, enc_proj_all)) {
@@ -1313,7 +1375,6 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
 
     std::vector<float> scratch_x;
     std::vector<float> scratch_probs;
-    std::vector<float> logits;
 
     int last_token  = -1;
     int step        = 0;
@@ -1331,8 +1392,9 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
     while (step < T_enc && iter < max_iters) {
         ++iter;
 
-        const int64_t t0 = ggml_time_us();
-        const float * decoder_out;
+        const int64_t t0                = ggml_time_us();
+        const bool    predictor_changed = predictor_dirty;
+        const float * decoder_out       = nullptr;
         if (predictor_dirty) {
             decoder_out = predictor_step_ggml(w.predictor, pg, last_token, state, next_state, scratch_x);
             if (decoder_out == nullptr) {
@@ -1344,17 +1406,16 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
         }
         const int64_t t1 = ggml_time_us();
 
-        const float * enc_proj = enc_proj_all.data() + static_cast<size_t>(step) * static_cast<size_t>(joint_h);
-        if (!joint_step(w.joint, jg, enc_proj, decoder_out, logits)) {
+        // RNNT joint output is just `n_token_cls` floats (no duration extras).
+        const float * token_logits =
+            joint.step(w.joint, jg, pg, decoder_out, enc_proj_all, step, T_enc, predictor_changed);
+        if (token_logits == nullptr) {
             return TRANSCRIBE_ERR_BACKEND;
         }
         const int64_t t2 = ggml_time_us();
         t_pred_us += t1 - t0;
         t_joint_us += t2 - t1;
-
-        // RNNT joint output is just `n_token_cls` floats (no duration extras).
-        const float * token_logits = logits.data();
-        const int     pred_token   = argmax_range(token_logits, n_token_cls);
+        const int pred_token = argmax_range(token_logits, n_token_cls);
 
         if (iter == 1 && transcribe::debug::enabled()) {
             const long long s_h = H;
@@ -1368,7 +1429,7 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
                 transcribe::debug::dump_host_f32(name_c, next_state.c[layer].data(), s_h, &s_h, 1, "decoder.lstm");
             }
             const long long s_n = w.joint.joint_n;
-            transcribe::debug::dump_host_f32("dec.joint.0", logits.data(), s_n, &s_n, 1, "decoder.joint");
+            transcribe::debug::dump_host_f32("dec.joint.0", token_logits, s_n, &s_n, 1, "decoder.joint");
         }
 
         const bool is_blank = (pred_token == blank_id);
@@ -1415,6 +1476,7 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
                 max_iters);
         return TRANSCRIBE_ERR_BACKEND;
     }
+    log_msg(TRANSCRIBE_LOG_LEVEL_DEBUG, "decoder: joint dispatches=%d batch=%d", joint.dispatches, joint.batch_size);
     if (capture != nullptr) {
         capture->enc_proj             = std::move(enc_proj_all);
         capture->enc_proj_first_frame = 0;
@@ -1468,11 +1530,13 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
     const int blank_id    = w.blank_id;
 
     // Per-call decode graphs (see decode_tdt_greedy for the lifecycle).
-    PredGraph  pg;
-    JointGraph jg;
-    build_pred_graph(pg, w.predictor, nt);
+    PredGraph   pg;
+    JointGraph  jg;
+    GreedyJoint joint(w.joint.joint_n);
+    const bool  cache_pred_proj = joint.batch_size > 1;
+    build_pred_graph(pg, w.predictor, nt, cache_pred_proj ? &w.joint : nullptr);
     if (pg.ready) {
-        build_joint_graph(jg, w.joint, pg.backend);
+        build_joint_graph(jg, w.joint, pg.backend, joint.batch_size, cache_pred_proj);
     }
     if (!pg.ready || !jg.ready) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet decoder: ggml decode graph build failed");
@@ -1509,7 +1573,6 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
 
     std::vector<float> scratch_x;
     std::vector<float> scratch_probs;
-    std::vector<float> logits;
 
     int last_token  = last_token_io;
     int step        = 0;
@@ -1523,7 +1586,8 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
     while (step < T_enc_new && iter < max_iters) {
         ++iter;
 
-        const float * decoder_out;
+        const bool    predictor_changed = predictor_dirty;
+        const float * decoder_out       = nullptr;
         if (predictor_dirty) {
             decoder_out = predictor_step_ggml(w.predictor, pg, last_token, state, next_state, scratch_x);
             if (decoder_out == nullptr) {
@@ -1534,13 +1598,12 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
             decoder_out = next_state.h.back().data();
         }
 
-        const float * enc_proj = enc_proj_all.data() + static_cast<size_t>(step) * static_cast<size_t>(joint_h);
-        if (!joint_step(w.joint, jg, enc_proj, decoder_out, logits)) {
+        const float * token_logits =
+            joint.step(w.joint, jg, pg, decoder_out, enc_proj_all, step, T_enc_new, predictor_changed);
+        if (token_logits == nullptr) {
             return TRANSCRIBE_ERR_BACKEND;
         }
-
-        const float * token_logits = logits.data();
-        const int     pred_token   = argmax_range(token_logits, n_token_cls);
+        const int pred_token = argmax_range(token_logits, n_token_cls);
 
         const bool is_blank = (pred_token == blank_id);
         if (is_blank) {
