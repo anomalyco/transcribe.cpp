@@ -218,7 +218,11 @@ void check_mel_case(const char * name, const MelSpec & spec, const std::vector<f
                 new_frames, d.max_abs, d.rms);
     CHECK(new_mels == old_mels);
     CHECK(new_frames == old_frames);
-    CHECK(d.max_abs < 1e-4);
+    // SpeechBrain uses 10*log10 (dB) where the legacy fp32 mixed-radix DFT
+    // differs from fp64 by ~1.1e-4 dB on x86_64 (~9.5e-5 dB on arm64).
+    const double max_tol = spec.top_db > 0.0f ? 2e-4 : 1e-4;
+    CHECK(d.max_abs < max_tol);
+    CHECK(d.rms < 1e-5);
 
     // Thread-count independence: per-frame work never crosses frames, so the
     // 1-thread and 8-thread outputs must be bit-identical.
