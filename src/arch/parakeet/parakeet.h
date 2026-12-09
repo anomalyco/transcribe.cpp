@@ -325,6 +325,57 @@ struct ParakeetStreamingGraph {
     }
 };
 
+// Scheduler-allocated steady-state buffered streaming graph (parakeet-unified).
+// Mirrors ParakeetStreamingGraph: all tensor handles are borrowed from
+// compute_ctx and become invalid when reset() is called before that context
+// is freed. The `*_survives` flags record whether ggml_gallocr left each
+// constant input tensor unaliased by any writer node in the allocated graph
+// (so steady-state chunks can skip re-uploading it as well as recomputing it).
+struct ParakeetBufferedGraph {
+    ggml_cgraph * graph             = nullptr;
+    ggml_tensor * mel_in            = nullptr;
+    ggml_tensor * pos_emb_in        = nullptr;
+    ggml_tensor * conv_pad_mask_in  = nullptr;
+    ggml_tensor * chunked_mask_in   = nullptr;
+    ggml_tensor * prompt_one_hot_in = nullptr;
+    ggml_tensor * out               = nullptr;
+
+    int     mel_n_frames            = -1;
+    int     effective_T             = -1;
+    int     left_frames             = -1;
+    int     chunk_frames            = -1;
+    int     right_frames            = -1;
+    int     kv_type                 = -1;
+    int32_t uploaded_prompt_id      = -1;
+    bool    pos_emb_survives        = false;
+    bool    conv_pad_mask_survives  = false;
+    bool    chunked_mask_survives   = false;
+    bool    prompt_one_hot_survives = false;
+    bool    ready                   = false;
+
+    void reset() noexcept {
+        graph                   = nullptr;
+        mel_in                  = nullptr;
+        pos_emb_in              = nullptr;
+        conv_pad_mask_in        = nullptr;
+        chunked_mask_in         = nullptr;
+        prompt_one_hot_in       = nullptr;
+        out                     = nullptr;
+        mel_n_frames            = -1;
+        effective_T             = -1;
+        left_frames             = -1;
+        chunk_frames            = -1;
+        right_frames            = -1;
+        kv_type                 = -1;
+        uploaded_prompt_id      = -1;
+        pos_emb_survives        = false;
+        conv_pad_mask_survives  = false;
+        chunked_mask_survives   = false;
+        prompt_one_hot_survives = false;
+        ready                   = false;
+    }
+};
+
 // Concrete context. The per-call compute context and the multi-backend
 // scheduler that dispatches encoder graph ops to the best available backend
 // are owned by the transcribe_session base (sched / compute_ctx).
@@ -337,6 +388,10 @@ struct ParakeetSession final : public transcribe_session {
     std::vector<float>    mel_buf;
     std::vector<float>    pos_buf;
     std::vector<float>    pos_div_term;
+    int                   pos_buf_len        = -1;
+    int                   pos_buf_d_model    = -1;
+    int                   pos_buf_zero_index = -1;
+    int                   pos_div_d_model    = -1;
     std::vector<float>    enc_host;
     std::vector<TdtToken> raw_tokens;
 
@@ -403,6 +458,42 @@ struct ParakeetSession final : public transcribe_session {
     // per-chunk dump file naming.
     int32_t buf_chunk_step      = 0;
     bool    buf_active          = false;
+
+    // Steady-state buffered chunk graph and constant-input host caches.
+    // Host vectors are freed in clear_buf_host_caches() on stream finalize /
+    // reset and on_scratch_released() so idle phys_footprint stays flat.
+    ParakeetBufferedGraph buf_graph;
+    std::vector<float>    buf_window_pcm;
+    std::vector<float>    buf_conv_pad_mask;
+    int                   buf_conv_pad_T = -1;
+    int                   buf_conv_pad_P = -1;
+    std::vector<float>    buf_chunked_mask;
+    int                   buf_chunked_mask_T     = -1;
+    int                   buf_chunked_mask_left  = -1;
+    int                   buf_chunked_mask_chunk = -1;
+    int                   buf_chunked_mask_right = -1;
+    int                   buf_chunked_mask_valid = -1;
+    std::vector<float>    buf_prompt_one_hot;
+    int                   buf_prompt_P   = -1;
+    int                   buf_prompt_T   = -1;
+    int32_t               buf_prompt_pid = -1;
+
+    void clear_buf_host_caches() noexcept {
+        std::vector<float>{}.swap(buf_window_pcm);
+        std::vector<float>{}.swap(buf_conv_pad_mask);
+        std::vector<float>{}.swap(buf_chunked_mask);
+        std::vector<float>{}.swap(buf_prompt_one_hot);
+        buf_conv_pad_T         = -1;
+        buf_conv_pad_P         = -1;
+        buf_chunked_mask_T     = -1;
+        buf_chunked_mask_left  = -1;
+        buf_chunked_mask_chunk = -1;
+        buf_chunked_mask_right = -1;
+        buf_chunked_mask_valid = -1;
+        buf_prompt_P           = -1;
+        buf_prompt_T           = -1;
+        buf_prompt_pid         = -1;
+    }
 
     ParakeetSession() = default;
     ~ParakeetSession() override;
