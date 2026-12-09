@@ -899,9 +899,18 @@ transcribe_status decode_streams(CohereV2Session *                    s,
     if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
         return st;
     }
-    bool enc_flash_unused = false;
-    bool dec_flash =
-        !primary_is_cpu(m) &&
+    // Default decoder flash-attention off on CPU (reference-dtype parity path)
+    // and on Metal: at n_q == 1 with short KV (<=512), ggml-metal's fa_vec
+    // kernel splits across nwg=32 with a reduce pass and runs
+    // kernel_flash_attn_ext_pad per layer/step on unaligned cross-attention
+    // lengths (T_valid % 32 != 0), regressing 2B decode by +4.2% (F16 KV) to
+    // +10.9% (F32 KV) vs manual mul_mat (mirrors moonshine's !is_metal policy).
+    // Non-Metal GPUs (Vulkan, CUDA, ROCm) keep it on when supported;
+    // TRANSCRIBE_FORCE_FLASH=1 still overrides on Metal.
+    const bool is_metal         = (m->plan.primary_kind == transcribe::BackendKind::Metal);
+    bool       enc_flash_unused = false;
+    bool       dec_flash =
+        !primary_is_cpu(m) && !is_metal &&
         backend_supports_flash_attn(m->plan.primary, hp.dec_head_dim, hp.dec_n_heads, hp.dec_n_kv_heads, req.kv_type) &&
         backend_supports_flash_attn(m->plan.primary, hp.dec_head_dim, hp.dec_n_heads, hp.dec_n_heads, req.kv_type);
     transcribe::flash::apply_env_overrides(enc_flash_unused, dec_flash);
