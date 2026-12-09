@@ -8,37 +8,42 @@
 //   * Reflect padding by n_fft/2 on each side. The NeMo source says
 //     pad_mode="constant" but the ONNX export (and the released
 //     checkpoint) use reflect; trust the ONNX.
-//   * STFT in fp32 for the mixed-radix path (whisper, n_fft=400),
-//     fp64 for the radix-2 vDSP path (parakeet/cohere, n_fft=512).
-//     fp32 mixed-radix matches whisper.cpp and is WER-neutral.
+//   * STFT in fp64 for every n_fft (see transcribe-rfft.h: half-size
+//     real-to-complex FFT, radix-4 DIT for powers of two, Stockham
+//     mixed-radix [4, 2, 5, 5] for 400, two frames per pass).
 //   * Window: symmetric Hann length win_length zero-padded to n_fft
 //     (NeMo passes periodic=False, features.py:316).
 //   * Power spectrum: re^2 + im^2 (mag_power=2.0 folded into squaring).
-//   * Mel filterbank: Slaney-normalized librosa formula, ~3e-7 vs ONNX.
+//   * Mel filterbank: Slaney-normalized librosa formula, ~3e-7 vs ONNX,
+//     stored as a sparse banded CSR (only the ~504 non-zero weights of
+//     the n_fft=512 / 128-bin bank are ever touched).
 //   * Log epsilon: 2^-24 (NeMo log_zero_guard_value, features.py:256).
 //   * Per-feature normalize: UNBIASED variance, divides by (n-1)
 //     (NeMo normalize_batch, features.py:79); biased drifts ~1/n.
 //   * Normalize epsilon: 1e-5 (NeMo CONSTANT).
 //   * Dither: never applied (NeMo gates it on self.training).
 //
+// Threading: frames are cut into L1-resident tiles and handed out through a
+// lock-free atomic cursor, so fast cores steal more tiles than slow ones and
+// no thread waits on a fixed stride of the frame range. Each tile builds only
+// the pre-emphasized, padded PCM its own frames read (no serial pass over the
+// utterance), runs the 2-frame lockstep FFT, and fuses the sparse mel dot and
+// the log into the frame's output slot. Nothing is summed across frames, so
+// the output is bit-identical at any thread count.
+//
 // Output: [num_mels, n_frames] row-major float32; backend-free.
 
 #include "transcribe-mel.h"
 
 #include "transcribe-batch-util.h"
-
-#ifdef __APPLE__
-#    include <Accelerate/Accelerate.h>
-#elif TRANSCRIBE_HAS_BLAS
-#    include <cblas.h>
-#endif
+#include "transcribe-rfft.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
-#include <thread>
 #include <vector>
 
 #ifndef M_PI
@@ -151,135 +156,6 @@ void build_hamming_window_periodic_padded(int win_length, int n_fft, std::vector
     }
 }
 
-// In-place radix-2 Cooley-Tukey FFT, fp64. Operates on n complex
-// numbers stored as interleaved (re, im, re, im, ...). n must be a
-// power of 2. For n=512 (Parakeet) this is ~80 lines and runs in
-// ~10 us per call; the entire jfk.wav frontend (1101 frames) takes
-// well under 50 ms on M-series.
-//
-// Why not vendor pocketfft / KISS FFT: n_fft=512 is small, the
-// frontend is one-time per audio buffer (not on the inference hot
-// path), and a single hand-rolled radix-2 keeps the dependency
-// surface zero. Drop in pocketfft only if profiling later shows the
-// frontend is a bottleneck.
-// Per-MelFrontend sin/cos cache, indexed by 2π*i / lut_size. The mixed-
-// radix path is the only consumer; lut_size == n_fft so every recursion
-// size N (n_fft → n_fft/2 → … → odd leaf) divides it. Stride at level N
-// is lut_size / N, and (k*n*stride) % lut_size lands on the right phase.
-
-// Naive O(N^2) DFT leaf for the mixed-radix path. Used when N hits an
-// odd factor during recursive halving (e.g. N=400 → 200 → 100 → 50 → 25
-// odd → leaf). Uses the per-frontend fp32 LUT (lut_size divisible by N
-// by construction).
-void dft_naive_f32(const float * in, int N, const float * cos_lut, const float * sin_lut, int lut_size, float * out) {
-    const int stride = lut_size / N;
-    for (int k = 0; k < N; ++k) {
-        float re = 0.0f;
-        float im = 0.0f;
-        for (int n = 0; n < N; ++n) {
-            const int idx = (k * n * stride) % lut_size;
-            re += in[n] * cos_lut[idx];
-            im -= in[n] * sin_lut[idx];
-        }
-        out[2 * k]     = re;
-        out[2 * k + 1] = im;
-    }
-}
-
-// Cooley-Tukey mixed-radix FFT. Recursively halves while N is even and
-// falls back to naive DFT on odd leaves. Algorithm lifted from
-// whisper.cpp (src/whisper.cpp::fft); lines up with our need to STFT
-// Whisper's n_fft=400 = 2^4 * 5^2 efficiently (25-point DFT leaves,
-// four levels of radix-2 butterflies above).
-//
-// Buffer contract:
-//   in    : 2*N floats. First N hold the real input; second N are
-//           used as scratch for the even/odd split at this level.
-//   out   : 8*N floats. The top-level result lands in the first 2*N;
-//           recursion uses the remainder as intermediate output.
-void mixed_radix_fft_f32(float * in, int N, const float * cos_lut, const float * sin_lut, int lut_size, float * out) {
-    if (N == 1) {
-        out[0] = in[0];
-        out[1] = 0.0f;
-        return;
-    }
-    if (N & 1) {
-        dft_naive_f32(in, N, cos_lut, sin_lut, lut_size, out);
-        return;
-    }
-    const int half_N = N / 2;
-    float *   even   = in + N;
-    for (int i = 0; i < half_N; ++i) {
-        even[i] = in[2 * i];
-    }
-    float * even_fft = out + 2 * N;
-    mixed_radix_fft_f32(even, half_N, cos_lut, sin_lut, lut_size, even_fft);
-
-    float * odd = even;
-    for (int i = 0; i < half_N; ++i) {
-        odd[i] = in[2 * i + 1];
-    }
-    float * odd_fft = even_fft + N;
-    mixed_radix_fft_f32(odd, half_N, cos_lut, sin_lut, lut_size, odd_fft);
-
-    const int step = lut_size / N;
-    for (int k = 0; k < half_N; ++k) {
-        const int   idx           = k * step;
-        const float w_re          = cos_lut[idx];
-        const float w_im          = -sin_lut[idx];
-        const float re_odd        = odd_fft[2 * k];
-        const float im_odd        = odd_fft[2 * k + 1];
-        out[2 * k]                = even_fft[2 * k] + w_re * re_odd - w_im * im_odd;
-        out[2 * k + 1]            = even_fft[2 * k + 1] + w_re * im_odd + w_im * re_odd;
-        out[2 * (k + half_N)]     = even_fft[2 * k] - w_re * re_odd + w_im * im_odd;
-        out[2 * (k + half_N) + 1] = even_fft[2 * k + 1] - w_re * im_odd - w_im * re_odd;
-    }
-}
-
-void fft_radix2(double * data, int n) {
-    // Bit-reversal permutation.
-    int j = 0;
-    for (int i = 1; i < n; ++i) {
-        int bit = n >> 1;
-        for (; j & bit; bit >>= 1) {
-            j ^= bit;
-        }
-        j ^= bit;
-        if (i < j) {
-            std::swap(data[2 * i], data[2 * j]);
-            std::swap(data[2 * i + 1], data[2 * j + 1]);
-        }
-    }
-    // Cooley-Tukey butterflies. Twiddle factors are computed
-    // incrementally per butterfly group; this drifts by a few ULPs
-    // for very large n but is bit-stable for n=512.
-    for (int len = 2; len <= n; len <<= 1) {
-        const double ang     = -2.0 * M_PI / static_cast<double>(len);
-        const double wlen_re = std::cos(ang);
-        const double wlen_im = std::sin(ang);
-        for (int i = 0; i < n; i += len) {
-            double w_re = 1.0;
-            double w_im = 0.0;
-            for (int k = 0; k < len / 2; ++k) {
-                const int    a      = 2 * (i + k);
-                const int    b      = 2 * (i + k + len / 2);
-                const double u_re   = data[a];
-                const double u_im   = data[a + 1];
-                const double v_re   = data[b] * w_re - data[b + 1] * w_im;
-                const double v_im   = data[b] * w_im + data[b + 1] * w_re;
-                data[a]             = u_re + v_re;
-                data[a + 1]         = u_im + v_im;
-                data[b]             = u_re - v_re;
-                data[b + 1]         = u_im - v_im;
-                const double tmp_re = w_re * wlen_re - w_im * wlen_im;
-                const double tmp_im = w_re * wlen_im + w_im * wlen_re;
-                w_re                = tmp_re;
-                w_im                = tmp_im;
-            }
-        }
-    }
-}
-
 }  // namespace
 
 // ---------- MelFrontend ----------
@@ -315,9 +191,15 @@ MelFrontend::MelFrontend(const MelConfig & cfg) : cfg_(cfg) {
                                     static_cast<double>(cfg.f_max), mel_fb_);
     }
 
+    // Sparse banded filterbank: per mel row, the exact [lo, hi) span of
+    // non-zero weights and a contiguous copy of those weights. The fused
+    // per-frame dot walks only that band, so a 128-bin n_fft=512 bank costs
+    // ~504 multiply-adds per frame instead of 32,896.
     const int n_rows = n_freq_ > 0 ? static_cast<int>(mel_fb_.size() / static_cast<size_t>(n_freq_)) : 0;
-    fb_lo_.assign(n_rows, 0);
-    fb_hi_.assign(n_rows, 0);
+    fb_lo_.assign(static_cast<size_t>(n_rows), 0);
+    fb_hi_.assign(static_cast<size_t>(n_rows), 0);
+    fb_off_.assign(static_cast<size_t>(n_rows), 0);
+    fb_w_.clear();
     for (int m = 0; m < n_rows; ++m) {
         const float * row = mel_fb_.data() + static_cast<size_t>(m) * n_freq_;
         int           lo  = n_freq_;
@@ -329,26 +211,19 @@ MelFrontend::MelFrontend(const MelConfig & cfg) : cfg_(cfg) {
             }
         }
         if (lo < hi) {
-            fb_lo_[m] = lo - lo % 4;
-            fb_hi_[m] = hi;
+            fb_lo_[static_cast<size_t>(m)]  = lo;
+            fb_hi_[static_cast<size_t>(m)]  = hi;
+            fb_off_[static_cast<size_t>(m)] = static_cast<int>(fb_w_.size());
+            for (int k = lo; k < hi; ++k) {
+                fb_w_.push_back(static_cast<double>(row[k]));
+            }
+        } else {
+            fb_off_[static_cast<size_t>(m)] = static_cast<int>(fb_w_.size());
         }
     }
 
-    // Sin/cos LUT for the mixed-radix FFT. Only the non-pow2 path
-    // consumes it; pow2 sizes go through fft_radix2 (Linux) or vDSP
-    // (Apple), both of which carry their own twiddle factors.
-    const bool n_fft_is_pow2 = ((cfg.n_fft > 0) && ((cfg.n_fft & (cfg.n_fft - 1)) == 0));
-    if (!n_fft_is_pow2) {
-        cos_lut_.resize(cfg.n_fft);
-        sin_lut_.resize(cfg.n_fft);
-        for (int i = 0; i < cfg.n_fft; ++i) {
-            // Compute in fp64 for accuracy, store as fp32 to match the
-            // FFT precision. The downcast is one-time per construction.
-            const double theta = 2.0 * M_PI * i / cfg.n_fft;
-            cos_lut_[i]        = static_cast<float>(std::cos(theta));
-            sin_lut_[i]        = static_cast<float>(std::sin(theta));
-        }
-    }
+    // Twiddle tables + stage schedule for the STFT.
+    detail::rfft_plan_init(plan_, cfg.n_fft);
 }
 
 int MelFrontend::n_frames_for(size_t n_samples) const {
@@ -397,10 +272,10 @@ transcribe_status MelFrontend::compute(const float *        pcm,
     if (pcm == nullptr) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    const int  n_fft  = cfg_.n_fft;
-    const int  hop    = cfg_.hop_length;
-    const int  n_mels = cfg_.num_mels;
-    const int  n_freq = n_freq_;
+    const int n_fft  = cfg_.n_fft;
+    const int hop    = cfg_.hop_length;
+    const int n_mels = cfg_.num_mels;
+
     const int  win    = cfg_.win_length;
     const int  pad    = n_fft / 2;
     const bool no_pad = (cfg_.pad_mode == "none");
@@ -417,111 +292,13 @@ transcribe_status MelFrontend::compute(const float *        pcm,
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
 
-    // ---- 1. Pad + pre-emphasis ----
+    // ---- 1. STFT + sparse mel filterbank matmul + log ----
     //
-    // The non-pow2 (mixed-radix) path runs fp32 throughout, so build the
-    // padded buffer directly in fp32 and skip the intermediate emph copy.
-    // The pow2 paths (vDSP / hand-rolled radix-2) stay fp64 since their
-    // FFT routines are fp64-native.
-    const bool n_fft_is_pow2 = ((n_fft > 0) && ((n_fft & (n_fft - 1)) == 0));
-
-    std::vector<float>  padded_f32;
-    std::vector<float>  window_f32;
-    std::vector<double> padded;
-
-    if (!n_fft_is_pow2) {
-        // FP32 path: pre-emphasis (or copy) directly into the middle of
-        // padded_f32, then reflect/zero-pad in place. window_ is
-        // downcast once for the worker.
-        padded_f32.resize(n_samples + 2 * static_cast<size_t>(pad));
-        if (cfg_.pre_emphasis != 0.0f) {
-            const float alpha = cfg_.pre_emphasis;
-            padded_f32[pad]   = pcm[0];
-            for (size_t i = 1; i < n_samples; ++i) {
-                padded_f32[pad + i] = pcm[i] - alpha * pcm[i - 1];
-            }
-        } else {
-            std::memcpy(padded_f32.data() + pad, pcm, n_samples * sizeof(float));
-        }
-        if (use_reflect) {
-            // padded[i] = src[pad - i] for i in [0, pad). After writing
-            // src into padded_f32[pad..pad+n_samples), this becomes
-            // padded_f32[i] = padded_f32[2*pad - i].
-            for (int i = 0; i < pad; ++i) {
-                padded_f32[i] = padded_f32[2 * pad - i];
-            }
-            for (int i = 0; i < pad; ++i) {
-                padded_f32[static_cast<size_t>(pad) + n_samples + i] =
-                    padded_f32[static_cast<size_t>(pad) + n_samples - 2 - i];
-            }
-        } else {
-            std::memset(padded_f32.data(), 0, static_cast<size_t>(pad) * sizeof(float));
-            std::memset(padded_f32.data() + pad + n_samples, 0, static_cast<size_t>(pad) * sizeof(float));
-        }
-
-        window_f32.resize(n_fft);
-        for (int i = 0; i < n_fft; ++i) {
-            window_f32[i] = static_cast<float>(window_[i]);
-        }
-    } else {
-        // FP64 path (Parakeet, Cohere): unchanged. emph buffer + fp64
-        // padded, identical to the original implementation.
-        std::vector<double> emph(n_samples);
-        if (cfg_.pre_emphasis != 0.0f) {
-            const double alpha = static_cast<double>(cfg_.pre_emphasis);
-            emph[0]            = static_cast<double>(pcm[0]);
-            for (size_t i = 1; i < n_samples; ++i) {
-                emph[i] = static_cast<double>(pcm[i]) - alpha * static_cast<double>(pcm[i - 1]);
-            }
-        } else {
-            for (size_t i = 0; i < n_samples; ++i) {
-                emph[i] = static_cast<double>(pcm[i]);
-            }
-        }
-
-        if (no_pad) {
-            // PyTorch center=False: no input padding. Sized so that the
-            // last frame (start=(n_frames-1)*hop) can read n_fft samples
-            // without overflowing. The trailing (n_fft - win_length) slots
-            // beyond the data are read but always multiplied by zero in
-            // the left-aligned window, so their value is irrelevant.
-            padded.resize(n_samples + static_cast<size_t>(n_fft - win), 0.0);
-            std::memcpy(padded.data(), emph.data(), n_samples * sizeof(double));
-        } else {
-            padded.resize(n_samples + 2 * static_cast<size_t>(pad));
-            if (use_reflect) {
-                for (int i = 0; i < pad; ++i) {
-                    padded[i] = emph[static_cast<size_t>(pad - i)];
-                }
-                std::memcpy(padded.data() + pad, emph.data(), n_samples * sizeof(double));
-                for (int i = 0; i < pad; ++i) {
-                    padded[static_cast<size_t>(pad) + n_samples + i] = emph[n_samples - 2 - static_cast<size_t>(i)];
-                }
-            } else {
-                std::memset(padded.data(), 0, static_cast<size_t>(pad) * sizeof(double));
-                std::memcpy(padded.data() + pad, emph.data(), n_samples * sizeof(double));
-                std::memset(padded.data() + pad + n_samples, 0, static_cast<size_t>(pad) * sizeof(double));
-            }
-        }
-    }
-
-    // ---- 3. STFT + mel filterbank matmul + log ----
-    //
-    // Output: log_mel[n_mels, n_frames] row-major float32. Two paths by
-    // n_fft factorization:
-    //
-    //   non-pow2 (Whisper, Qwen3-ASR): FFT worker fuses the per-frame mel
-    //     matmul + log directly into log_mel (no shared power[]), matmul
-    //     parallelized across stft_threads. Same as whisper.cpp; a win on
-    //     no-BLAS CPUs.
-    //   pow2 (Parakeet, Cohere): FFT worker writes shared power[], then a
-    //     post-pass does matmul + log via cblas_sgemm (much faster than a
-    //     per-frame scalar matmul). vDSP / fft_radix2 are fp64-native, so
-    //     the fp64 power[] avoids cast traffic.
-    //
-    // log mode (whisper_mode): per_utterance writes log10(max(x, 1e-10));
-    // per_feature writes log(x + 2^-24) (natural log; base is irrelevant
-    // to the per-bin mean/std normalize that follows).
+    // Output: log_mel[n_mels, n_frames] row-major float32. Frames are cut
+    // into tiles; each tile builds its own pre-emphasized/padded PCM span,
+    // runs 2-frame lockstep FFTs, and writes its frames straight into
+    // log_mel. Every frame is independent, so the output does not depend on
+    // the tile split or the thread count.
     std::vector<float> log_mel(static_cast<size_t>(n_mels) * static_cast<size_t>(n_frames));
 
     const bool whisper_mode = (cfg_.normalize == "per_utterance" || cfg_.normalize == "global");
@@ -531,243 +308,102 @@ transcribe_status MelFrontend::compute(const float *        pcm,
     const bool   db_mode  = (cfg_.normalize == "sentence_mean");
     const double db_floor = static_cast<double>(cfg_.log_clamp_min > 0.0f ? cfg_.log_clamp_min : 1.0e-10f);
 
+    // LASR / MedASR power clamp for the natural-log branch (0 disables).
+    const double clamp_ln = (cfg_.log_clamp_min > 0.0f) ? static_cast<double>(cfg_.log_clamp_min) : 0.0;
+
+    auto log_value = [&](double sum) -> float {
+        if (db_mode) {
+            if (sum < db_floor) {
+                sum = db_floor;
+            }
+            return static_cast<float>(10.0 * std::log10(sum));
+        }
+        if (whisper_mode) {
+            if (sum < 1.0e-10) {
+                sum = 1.0e-10;
+            }
+            return static_cast<float>(std::log10(sum));
+        }
+        if (clamp_ln > 0.0) {
+            if (sum < clamp_ln) {
+                sum = clamp_ln;
+            }
+            return static_cast<float>(std::log(sum));
+        }
+        return static_cast<float>(std::log(sum + static_cast<double>(kLogEps)));
+    };
+
     int stft_threads = n_threads;
     if (stft_threads <= 0) {
         stft_threads = default_n_threads();
     }
-    if (stft_threads > n_frames) {
-        stft_threads = std::max(1, n_frames);
+    stft_threads = std::max(1, stft_threads);
+
+    // Dynamic tile queue: ~4 tiles per worker (fast cores steal more than
+    // slow ones), never fewer than 16 frames per tile (tile setup - the
+    // padded span + the plan's scratch - must stay amortized), and never
+    // more tiles than there are frames.
+    int n_tiles = std::min(stft_threads * 4, std::max(1, n_frames / 16));
+    n_tiles     = std::min(n_tiles, n_frames);
+    n_tiles     = std::min(n_tiles, 72);
+    if (n_tiles < 1) {
+        n_tiles = 1;
     }
+    const int n_workers = std::min(stft_threads, n_tiles);
 
-    // Per-thread worker dispatcher. Strided frame assignment (stride =
-    // stft_threads) keeps load balanced and per-thread memory access
-    // patterns mostly sequential. run_on_threads joins every thread and
-    // hands worker exceptions back to the caller.
-    auto run_threaded = [&](auto && worker) {
-        run_on_threads(stft_threads, worker);
-    };
+    const double     alpha = static_cast<double>(cfg_.pre_emphasis);
+    std::atomic<int> cursor{ 0 };
 
-    if (!n_fft_is_pow2) {
-        // Fused worker: window mul → mixed-radix FFT → power → mel
-        // matmul + log → log_mel, all fp32, all per-frame on this thread.
-        // Matmul uses a 4-way-unrolled fp64 accumulator for numerical
-        // stability; cast back to fp32 at the log boundary.
-        auto worker = [&](int tid) {
-            std::vector<float> fft_in(2 * static_cast<size_t>(n_fft), 0.0f);
-            std::vector<float> fft_out(8 * static_cast<size_t>(n_fft), 0.0f);
-            std::vector<float> power_scratch(static_cast<size_t>(n_freq));
-            for (int t = tid; t < n_frames; t += stft_threads) {
-                const size_t start = static_cast<size_t>(t) * static_cast<size_t>(hop);
-                for (int n = 0; n < n_fft; ++n) {
-                    fft_in[n] = padded_f32[start + n] * window_f32[n];
-                }
-                mixed_radix_fft_f32(fft_in.data(), n_fft, cos_lut_.data(), sin_lut_.data(),
-                                    static_cast<int>(cos_lut_.size()), fft_out.data());
-                for (int k = 0; k < n_freq; ++k) {
-                    const float re   = fft_out[2 * k];
-                    const float im   = fft_out[2 * k + 1];
-                    power_scratch[k] = re * re + im * im;
-                }
+    auto worker = [&](int /*tid*/) {
+        detail::RfftWorkspace ws;
+        ws.reset(plan_);
+        std::vector<double> local;
+        for (;;) {
+            const int tile = cursor.fetch_add(1, std::memory_order_relaxed);
+            if (tile >= n_tiles) {
+                break;
+            }
+            const int t0 = static_cast<int>(static_cast<long long>(tile) * n_frames / n_tiles);
+            const int t1 = static_cast<int>(static_cast<long long>(tile + 1) * n_frames / n_tiles);
+            if (t1 <= t0) {
+                continue;
+            }
+            const int tlen = t1 - t0;
+            const int need = (tlen - 1) * hop + n_fft;
+            local.resize(static_cast<size_t>(need));
+            detail::fill_tile_padded(pcm, n_samples, alpha, pad, use_reflect, no_pad, t0 * hop, need, local.data());
+
+            int lt   = 0;
+            int base = 0;
+            while (lt < tlen) {
+                const bool has_second = (lt + 1) < tlen;
+                const int  base1      = has_second ? base + hop : base;
+                detail::rfft_pair_power_windowed(plan_, ws, local.data(), base, base1, window_.data());
+                const detail::Vec2 * power = ws.power.data();
+
+                const size_t col = static_cast<size_t>(t0 + lt);
                 for (int m = 0; m < n_mels; ++m) {
-                    const float * fb_row = mel_fb_.data() + static_cast<size_t>(m) * n_freq;
-                    const int     k_hi   = fb_hi_[static_cast<size_t>(m)];
-                    double        sum    = 0.0;
-                    int           k      = fb_lo_[static_cast<size_t>(m)];
-                    for (; k < k_hi && k < n_freq - 3; k += 4) {
-                        sum += static_cast<double>(fb_row[k]) * static_cast<double>(power_scratch[k]) +
-                               static_cast<double>(fb_row[k + 1]) * static_cast<double>(power_scratch[k + 1]) +
-                               static_cast<double>(fb_row[k + 2]) * static_cast<double>(power_scratch[k + 2]) +
-                               static_cast<double>(fb_row[k + 3]) * static_cast<double>(power_scratch[k + 3]);
+                    const int      lo  = fb_lo_[static_cast<size_t>(m)];
+                    const int      hi  = fb_hi_[static_cast<size_t>(m)];
+                    const double * w   = fb_w_.data() + fb_off_[static_cast<size_t>(m)];
+                    detail::Vec2   acc = detail::v2_splat(0.0);
+                    for (int k = lo, wi = 0; k < hi; ++k, ++wi) {
+                        acc = detail::v2_fma(detail::v2_splat(w[wi]), power[k], acc);
                     }
-                    for (; k < k_hi; ++k) {
-                        sum += static_cast<double>(fb_row[k]) * static_cast<double>(power_scratch[k]);
+                    double sums[2];
+                    detail::v2_store(sums, acc);
+                    const size_t idx = static_cast<size_t>(m) * static_cast<size_t>(n_frames) + col;
+                    log_mel[idx]     = log_value(sums[0]);
+                    if (has_second) {
+                        log_mel[idx + 1] = log_value(sums[1]);
                     }
-                    float result;
-                    if (db_mode) {
-                        if (sum < db_floor) {
-                            sum = db_floor;
-                        }
-                        result = static_cast<float>(10.0 * std::log10(sum));
-                    } else if (whisper_mode) {
-                        if (sum < 1.0e-10) {
-                            sum = 1.0e-10;
-                        }
-                        result = static_cast<float>(std::log10(sum));
-                    } else {
-                        result = static_cast<float>(std::log(sum + static_cast<double>(kLogEps)));
-                    }
-                    log_mel[static_cast<size_t>(m) * n_frames + t] = result;
                 }
-            }
-        };
-        run_threaded(worker);
-    } else {
-        // pow2 paths (Parakeet, Cohere): unchanged structure. FFT
-        // worker writes shared power[]; post-pass does the matmul +
-        // log.
-        std::vector<float> power(static_cast<size_t>(n_frames) * static_cast<size_t>(n_freq));
-
-#ifdef __APPLE__
-        // vDSP real-input FFT (fp64, vectorized via Accelerate SIMD).
-        int log2n = 0;
-        {
-            int tmp = n_fft;
-            while (tmp > 1) {
-                tmp >>= 1;
-                ++log2n;
+                lt += 2;
+                base += 2 * hop;
             }
         }
-
-        // A single FFTSetupD is shared across threads: it stores
-        // precomputed twiddle factors, not transient state. vDSP's
-        // forward FFT is thread-safe given per-thread split-complex
-        // buffers.
-        FFTSetupD    fft_setup = vDSP_create_fftsetupD(log2n, FFT_RADIX2);
-        const size_t half_n    = static_cast<size_t>(n_fft / 2);
-
-        // Destroyed on every exit, including a worker exception rethrown by
-        // run_threaded.
-        struct FftSetupGuard {
-            FFTSetupD setup;
-
-            ~FftSetupGuard() { vDSP_destroy_fftsetupD(setup); }
-        } fft_setup_guard{ fft_setup };
-
-        auto worker = [&](int tid) {
-            std::vector<double>   fft_real(half_n);
-            std::vector<double>   fft_imag(half_n);
-            DSPDoubleSplitComplex split = { fft_real.data(), fft_imag.data() };
-
-            for (int t = tid; t < n_frames; t += stft_threads) {
-                const size_t start = static_cast<size_t>(t) * static_cast<size_t>(hop);
-                for (size_t k = 0; k < half_n; ++k) {
-                    fft_real[k] = padded[start + 2 * k] * window_[2 * k];
-                    fft_imag[k] = padded[start + 2 * k + 1] * window_[2 * k + 1];
-                }
-                vDSP_fft_zripD(fft_setup, &split, 1, log2n, FFT_FORWARD);
-                // vDSP output is 2x the standard DFT, so power is 4x.
-                // realp[0]=DC*2, imagp[0]=Nyquist*2, otherwise complex
-                // pairs in (realp[k], imagp[k]).
-                float * pwr_row    = power.data() + static_cast<size_t>(t) * n_freq;
-                pwr_row[0]         = static_cast<float>(fft_real[0] * fft_real[0] * 0.25);
-                pwr_row[n_fft / 2] = static_cast<float>(fft_imag[0] * fft_imag[0] * 0.25);
-                for (size_t k = 1; k < half_n; ++k) {
-                    pwr_row[k] = static_cast<float>((fft_real[k] * fft_real[k] + fft_imag[k] * fft_imag[k]) * 0.25);
-                }
-            }
-        };
-        run_threaded(worker);
-#else
-        // Hand-rolled radix-2 Cooley-Tukey FFT fallback for non-Apple.
-        auto worker = [&](int tid) {
-            std::vector<double> frame(2 * static_cast<size_t>(n_fft));
-            for (int t = tid; t < n_frames; t += stft_threads) {
-                const size_t start = static_cast<size_t>(t) * static_cast<size_t>(hop);
-                for (int k = 0; k < n_fft; ++k) {
-                    frame[2 * static_cast<size_t>(k)]     = padded[start + static_cast<size_t>(k)] * window_[k];
-                    frame[2 * static_cast<size_t>(k) + 1] = 0.0;
-                }
-                fft_radix2(frame.data(), n_fft);
-                float * pwr_row = power.data() + static_cast<size_t>(t) * n_freq;
-                for (int k = 0; k < n_freq; ++k) {
-                    const double re = frame[2 * static_cast<size_t>(k)];
-                    const double im = frame[2 * static_cast<size_t>(k) + 1];
-                    pwr_row[k]      = static_cast<float>(re * re + im * im);
-                }
-            }
-        };
-        run_threaded(worker);
-#endif
-
-        // pow2 post-pass matmul + log → log_mel.
-#if defined(__APPLE__) || TRANSCRIBE_HAS_BLAS
-        // C = A @ B^T  where A=[n_mels, n_freq], B=[n_frames, n_freq].
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n_mels, n_frames, n_freq, 1.0f, mel_fb_.data(), n_freq,
-                    power.data(), n_freq, 0.0f, log_mel.data(), n_frames);
-        {
-            const size_t total = static_cast<size_t>(n_mels) * static_cast<size_t>(n_frames);
-            if (db_mode) {
-                for (size_t i = 0; i < total; ++i) {
-                    double v = static_cast<double>(log_mel[i]);
-                    if (v < db_floor) {
-                        v = db_floor;
-                    }
-                    log_mel[i] = static_cast<float>(10.0 * std::log10(v));
-                }
-            } else if (whisper_mode) {
-                for (size_t i = 0; i < total; ++i) {
-                    double v = static_cast<double>(log_mel[i]);
-                    if (v < 1.0e-10) {
-                        v = 1.0e-10;
-                    }
-                    log_mel[i] = static_cast<float>(std::log10(v));
-                }
-            } else if (cfg_.log_clamp_min > 0.0f) {
-                // LASR/MedASR: natural log with explicit floor-clamp
-                // (vs NeMo's log(x + kLogEps)). Differs only in the small-
-                // power regime; the clamp keeps the result bounded at
-                // log(clamp_min) instead of plunging to -log(kLogEps).
-                const float clamp = cfg_.log_clamp_min;
-                for (size_t i = 0; i < total; ++i) {
-                    float v = log_mel[i];
-                    if (v < clamp) {
-                        v = clamp;
-                    }
-                    log_mel[i] = std::log(v);
-                }
-            } else {
-                for (size_t i = 0; i < total; ++i) {
-                    log_mel[i] = std::log(log_mel[i] + kLogEps);
-                }
-            }
-        }
-#else
-        // Scalar fused matmul + log fallback (no BLAS available).
-        for (int t = 0; t < n_frames; ++t) {
-            const float * pwr = power.data() + static_cast<size_t>(t) * n_freq;
-            for (int m = 0; m < n_mels; ++m) {
-                const float * fb_row = mel_fb_.data() + static_cast<size_t>(m) * n_freq;
-                const int     k_hi   = fb_hi_[static_cast<size_t>(m)];
-                double        sum    = 0.0;
-                int           k      = fb_lo_[static_cast<size_t>(m)];
-                for (; k < k_hi && k < n_freq - 3; k += 4) {
-                    sum += static_cast<double>(fb_row[k]) * static_cast<double>(pwr[k]) +
-                           static_cast<double>(fb_row[k + 1]) * static_cast<double>(pwr[k + 1]) +
-                           static_cast<double>(fb_row[k + 2]) * static_cast<double>(pwr[k + 2]) +
-                           static_cast<double>(fb_row[k + 3]) * static_cast<double>(pwr[k + 3]);
-                }
-                for (; k < k_hi; ++k) {
-                    sum += static_cast<double>(fb_row[k]) * static_cast<double>(pwr[k]);
-                }
-                float result;
-                if (db_mode) {
-                    if (sum < db_floor) {
-                        sum = db_floor;
-                    }
-                    result = static_cast<float>(10.0 * std::log10(sum));
-                } else if (whisper_mode) {
-                    if (sum < 1.0e-10) {
-                        sum = 1.0e-10;
-                    }
-                    result = static_cast<float>(std::log10(sum));
-                } else if (cfg_.log_clamp_min > 0.0f) {
-                    const double clamp = static_cast<double>(cfg_.log_clamp_min);
-                    if (sum < clamp) {
-                        sum = clamp;
-                    }
-                    result = static_cast<float>(std::log(sum));
-                } else {
-                    result = static_cast<float>(std::log(sum + static_cast<double>(kLogEps)));
-                }
-                log_mel[static_cast<size_t>(m) * n_frames + t] = result;
-            }
-        }
-#endif
-    }
-
-    std::vector<double>().swap(padded);
-    std::vector<float>().swap(padded_f32);
-    std::vector<float>().swap(window_f32);
+    };
+    run_on_threads(n_workers, worker);
 
     // ---- 5s. SpeechBrain sentence-mean normalize ----
     // log_mel already holds 10*log10(max(x, amin)). Top-dB floor over time

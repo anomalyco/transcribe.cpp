@@ -1883,6 +1883,52 @@ transcribe_apply_warnings(transcribe_mel_unit)
 add_test(NAME transcribe_mel_unit COMMAND transcribe_mel_unit)
 
 # -----------------------------------------------------------------------------
+# Log-mel / Kaldi fbank parity gate (Stockham mixed-radix + NEON STFT rewrite)
+# -----------------------------------------------------------------------------
+#
+# Compares the live frontends against the frozen pre-optimization
+# implementations (tests/mel_reference_legacy.inc,
+# tests/mel_reference_kaldi_legacy.inc) over 30 s of deterministic synthetic
+# audio, for every n_fft / window / pad / normalize shape the families use
+# (400 Whisper-Qwen3-Voxtral-SpeechBrain, 512 Parakeet-Cohere-LASR, Kaldi HTK
+# fbank SenseVoice-FunASR), asserting max_abs_diff < 1e-4 and that the output
+# is bit-identical at 1 and 8 threads. No model files, no fixtures.
+#
+# MEL_BENCH=1 prints 1T/8T timings for the old and new code.
+
+add_executable(transcribe_mel_parity_unit
+    mel_parity_unit.cpp)
+
+target_link_libraries(transcribe_mel_parity_unit PRIVATE transcribe)
+
+target_include_directories(transcribe_mel_parity_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+
+transcribe_apply_warnings(transcribe_mel_parity_unit)
+
+add_test(NAME transcribe_mel_parity_unit COMMAND transcribe_mel_parity_unit)
+
+# Same gate with the portable scalar (non-NEON) kernels compiled in, so the
+# x86_64 / Windows fallback path is exercised on arm64 hosts too. The two
+# frontend translation units are compiled straight into this binary with
+# -DTRANSCRIBE_RFFT_SCALAR, which supersedes the library's optimized copies.
+add_executable(transcribe_mel_parity_scalar_unit
+    mel_parity_unit.cpp
+    ${CMAKE_SOURCE_DIR}/src/transcribe-mel.cpp
+    ${CMAKE_SOURCE_DIR}/src/transcribe-kaldi-fbank.cpp)
+
+target_compile_definitions(transcribe_mel_parity_scalar_unit PRIVATE TRANSCRIBE_RFFT_SCALAR=1)
+
+target_link_libraries(transcribe_mel_parity_scalar_unit PRIVATE transcribe)
+
+target_include_directories(transcribe_mel_parity_scalar_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+
+transcribe_apply_warnings(transcribe_mel_parity_scalar_unit)
+
+add_test(NAME transcribe_mel_parity_scalar_unit COMMAND transcribe_mel_parity_scalar_unit)
+
+# -----------------------------------------------------------------------------
 # Tokenizer decode-only mode unit test
 # -----------------------------------------------------------------------------
 #
