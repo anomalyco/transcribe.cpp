@@ -31,6 +31,8 @@
 
 #pragma once
 
+#include "transcribe-rfft.h"
+
 #include <cstddef>
 #include <vector>
 
@@ -59,7 +61,13 @@ class KaldiFbankFrontend {
     // Output is row-major [T_lfr, d_input] stored in `out_features`.
     // Returns the number of LFR frames; 0 if the input is too short to
     // produce any LFR output (which means the model cannot run on it).
-    int compute(const float * pcm, size_t n_samples, std::vector<float> & out_features) const;
+    //
+    // `n_threads` bounds the frame-tile workers of the STFT (0 picks
+    // default_n_threads()). The default of 1 keeps the per-utterance callers
+    // that already run one utterance per worker (the batched encoder paths)
+    // from oversubscribing; a single-utterance caller can pass its session's
+    // thread budget instead. The output does not depend on it.
+    int compute(const float * pcm, size_t n_samples, std::vector<float> & out_features, int n_threads = 1) const;
 
     int d_input() const { return params_.d_input; }
 
@@ -70,10 +78,18 @@ class KaldiFbankFrontend {
     int lfr_n() const { return params_.lfr_n; }
 
   private:
-    KaldiFbankParams   params_;
-    int                padded_n_fft_ = 0;  // next_pow2(win_length)
-    std::vector<float> mel_fb_;            // [n_mels, padded_n_fft/2 + 1]
-    std::vector<float> window_;            // [win_length]
+    KaldiFbankParams    params_;
+    int                 padded_n_fft_ = 0;  // next_pow2(win_length)
+    std::vector<float>  window_f32_;        // [win_length], applied in float
+    std::vector<double> ones_;              // [padded_n_fft], exact no-op window
+    // Sparse banded HTK filterbank: non-zero span [fb_lo_, fb_hi_) per mel
+    // row, with the weights packed contiguously in fb_w_ from fb_off_.
+    std::vector<int>    fb_lo_;
+    std::vector<int>    fb_hi_;
+    std::vector<int>    fb_off_;
+    std::vector<double> fb_w_;
+    // Twiddle tables / stage schedule for the half-size real FFT.
+    detail::RfftPlan    plan_;
 };
 
 }  // namespace transcribe
