@@ -525,6 +525,7 @@ transcribe_status MelFrontend::compute(const float *        pcm,
     std::vector<float> log_mel(static_cast<size_t>(n_mels) * static_cast<size_t>(n_frames));
 
     const bool whisper_mode = (cfg_.normalize == "per_utterance" || cfg_.normalize == "global");
+    const bool atlas_mode   = (cfg_.normalize == "atlas_cmvn");
 
     // SpeechBrain power-to-dB (normalize == "sentence_mean"):
     // 10*log10(max(x, amin)) in fp64, one rounding at storage.
@@ -593,6 +594,9 @@ transcribe_status MelFrontend::compute(const float *        pcm,
                             sum = 1.0e-10;
                         }
                         result = static_cast<float>(std::log10(sum));
+                    } else if (atlas_mode) {
+                        const double floor_v = cfg_.log_clamp_min > 0.0f ? cfg_.log_clamp_min : 1.0e-6;
+                        result               = static_cast<float>(std::log(std::max(sum, floor_v)));
                     } else {
                         result = static_cast<float>(std::log(sum + static_cast<double>(kLogEps)));
                     }
@@ -805,6 +809,34 @@ transcribe_status MelFrontend::compute(const float *        pcm,
             }
         }
         out_mel      = std::move(log_mel);
+        out_n_mels   = n_mels;
+        out_n_frames = n_frames;
+        return TRANSCRIBE_OK;
+    }
+
+    // Atlas: natural-log mel, per-bin mean and biased variance over all
+    // centered frames. The reference uses sqrt(var) + 1e-5 (not sqrt(var+eps)).
+    if (atlas_mode) {
+        out_mel.resize(static_cast<size_t>(n_mels) * n_frames);
+        for (int m = 0; m < n_mels; ++m) {
+            const float * src  = log_mel.data() + static_cast<size_t>(m) * n_frames;
+            float *       dst  = out_mel.data() + static_cast<size_t>(m) * n_frames;
+            double        mean = 0.0;
+            for (int t = 0; t < n_frames; ++t) {
+                mean += src[t];
+            }
+            mean /= n_frames;
+            double var = 0.0;
+            for (int t = 0; t < n_frames; ++t) {
+                const double d = static_cast<double>(src[t]) - mean;
+                var += d * d;
+            }
+            var /= n_frames;
+            const double inv = 1.0 / (std::sqrt(var) + 1.0e-5);
+            for (int t = 0; t < n_frames; ++t) {
+                dst[t] = (src[t] - mean) * inv;
+            }
+        }
         out_n_mels   = n_mels;
         out_n_frames = n_frames;
         return TRANSCRIBE_OK;

@@ -52,6 +52,7 @@ parameter; existing kinds keep their slot for life.
 | `0x54534653`   | `SFST` | `RUN`    | retired in 0.4 (was `TRANSCRIBE_EXT_KIND_SORTFORMER_STREAM`); never reuse | sortformer | - |
 | `0x52444653`   | `SFDR` | `DIARIZE_RUN` | `TRANSCRIBE_EXT_KIND_SORTFORMER_DIARIZE`   | sortformer   | `include/transcribe/sortformer.h` |
 | `0x4444334E`   | `N3DD` | `DIARIZE_RUN` | `TRANSCRIBE_EXT_KIND_NEMOTRON3_DIAR_DIARIZE` | nemotron3_diar | `include/transcribe/nemotron3_diar.h` |
+| `0x534C5441`   | `ATLS` | `RUN`    | `TRANSCRIBE_EXT_KIND_ATLAS_ASR_RUN`            | atlas_asr    | `include/transcribe/atlas_asr_run.h` |
 
 Empty rows reserved for future allocations:
 

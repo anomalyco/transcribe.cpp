@@ -81,6 +81,9 @@ struct MelConfig {
     //                      per-utterance maximum, so each frame is
     //                      causal/streaming-safe. Still drops the trailing
     //                      center-pad STFT frame.
+    //   "atlas_cmvn"    — Atlas: natural log(max(power, log_clamp_min)),
+    //                     per-mel-bin mean and biased variance over all
+    //                     centered frames, divided by std + 1e-5.
     //   "sentence_mean" — SpeechBrain Fbank + InputNormalization(norm_type=
     //                     "sentence", std_norm=False): power-to-dB
     //                     10*log10(max(x, log_clamp_min)), then the

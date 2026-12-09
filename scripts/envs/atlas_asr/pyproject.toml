@@ -1,0 +1,14 @@
+[project]
+name = "transcribe-atlas-asr-env"
+version = "0.1.0"
+description = "Python env for Atlas FastConformer ASR reference dumps and conversion"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "torch>=2.2",
+    "gguf>=0.10",
+    "numpy>=1.26",
+    "pyarrow>=14",
+    "safetensors>=0.4",
+    "soundfile>=0.12",
+    "tokenizers>=0.20",
+]
