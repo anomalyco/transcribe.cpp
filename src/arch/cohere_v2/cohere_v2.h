@@ -43,21 +43,24 @@ void apply_family_invariants(transcribe_model & model);
 enum class DumpLevel { None = 0, Decoder = 1, Light = 2, Full = 3 };
 
 // Self + cross attention caches of one decoder stream (one utterance or one
-// long-form chunk). Self K [hd, n_ctx, n_kv_heads, n_layers] and V stored
-// transposed [n_ctx, hd, n_kv_heads, n_layers]; cross K [hd, T, n_heads,
-// n_layers], cross V [T, hd, n_heads, n_layers] (T = the valid encoder frames).
+// long-form chunk). When flash_layout is false (manual mul_mat attention),
+// V is stored transposed: self V [n_ctx, hd, n_kv_heads, n_layers] and
+// cross V [T, hd, n_heads, n_layers]. When flash_layout is true
+// (ggml_flash_attn_ext), V matches K: self V [hd, n_ctx, n_kv_heads, n_layers]
+// and cross V [hd, T, n_heads, n_layers] (T = the valid encoder frames).
 struct KvCache {
-    ggml_context *        ctx     = nullptr;
-    ggml_backend_buffer_t buffer  = nullptr;
-    ggml_tensor *         self_k  = nullptr;
-    ggml_tensor *         self_v  = nullptr;
-    ggml_tensor *         cross_k = nullptr;
-    ggml_tensor *         cross_v = nullptr;
-    ggml_type             type    = GGML_TYPE_F32;
-    int                   n_ctx   = 0;
-    int                   T       = 0;
+    ggml_context *        ctx          = nullptr;
+    ggml_backend_buffer_t buffer       = nullptr;
+    ggml_tensor *         self_k       = nullptr;
+    ggml_tensor *         self_v       = nullptr;
+    ggml_tensor *         cross_k      = nullptr;
+    ggml_tensor *         cross_v      = nullptr;
+    ggml_type             type         = GGML_TYPE_F32;
+    bool                  flash_layout = false;
+    int                   n_ctx        = 0;
+    int                   T            = 0;
 
-    bool init(ggml_backend_t backend, const HParams & hp, int n_ctx, int T, ggml_type type);
+    bool init(ggml_backend_t backend, const HParams & hp, int n_ctx, int T, ggml_type type, bool flash_layout = false);
     void free();
 
     KvCache() = default;

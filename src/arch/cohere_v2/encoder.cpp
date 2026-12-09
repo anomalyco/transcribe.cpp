@@ -275,20 +275,33 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     const int T = t_full;
 
     // ---- Masks and RoPE inputs (M CohereAsrV2Encoder.forward) ----
-    eg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
-    eg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
-    ggml_set_name(eg.rope_cos, "enc.rope.cos");
-    ggml_set_name(eg.rope_sin, "enc.rope.sin");
-    ggml_set_input(eg.rope_cos);
-    ggml_set_input(eg.rope_sin);
-    ggml_tensor * cos3 = ggml_reshape_3d(ctx, eg.rope_cos, hd, 1, T);
-    ggml_tensor * sin3 = ggml_reshape_3d(ctx, eg.rope_sin, hd, 1, T);
+    ggml_tensor * cos3 = nullptr;
+    ggml_tensor * sin3 = nullptr;
+    if (cfg.gpu) {
+        // GPU: fused ggml NEOX RoPE (one op instead of six; matches decoder
+        // static steps). CPU keeps the torch-formula host tables for reference
+        // parity.
+        eg.rope_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+        ggml_set_name(eg.rope_pos, "enc.rope.pos");
+        ggml_set_input(eg.rope_pos);
+    } else {
+        eg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
+        eg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, T);
+        ggml_set_name(eg.rope_cos, "enc.rope.cos");
+        ggml_set_name(eg.rope_sin, "enc.rope.sin");
+        ggml_set_input(eg.rope_cos);
+        ggml_set_input(eg.rope_sin);
+        cos3 = ggml_reshape_3d(ctx, eg.rope_cos, hd, 1, T);
+        sin3 = ggml_reshape_3d(ctx, eg.rope_sin, hd, 1, T);
+    }
+    ggml_tensor * attn_mask_fa = nullptr;
     if (t_valid < T) {
         // Key mask (create_bidirectional_mask over the subsampled attention
         // mask) and the conv module's frame mask.
-        eg.attn_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T, T);
+        eg.attn_mask = ggml_new_tensor_2d(ctx, cfg.use_flash ? GGML_TYPE_F16 : GGML_TYPE_F32, T, T);
         ggml_set_name(eg.attn_mask, "enc.attn_mask");
         ggml_set_input(eg.attn_mask);
+        attn_mask_fa = eg.attn_mask;
         eg.conv_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T);
         ggml_set_name(eg.conv_mask, "enc.conv_mask");
         ggml_set_input(eg.conv_mask);
@@ -342,18 +355,34 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_k_w, h), hd, nh, T);
                 v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_v_w, h), hd, nh, T);
             }
-            q = bd.rope(bd.rms(q, b.attn_q_norm), cos3, sin3);
-            k = bd.rope(bd.rms(k, b.attn_k_norm), cos3, sin3);
+            if (eg.rope_pos != nullptr) {
+                q = ggml_rope_ext(ctx, bd.rms(q, b.attn_q_norm), eg.rope_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0,
+                                  hp.enc_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                k = ggml_rope_ext(ctx, bd.rms(k, b.attn_k_norm), eg.rope_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0,
+                                  hp.enc_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            } else {
+                q = bd.rope(bd.rms(q, b.attn_q_norm), cos3, sin3);
+                k = bd.rope(bd.rms(k, b.attn_k_norm), cos3, sin3);
+            }
 
-            ggml_tensor * Q  = ggml_permute(ctx, q, 0, 2, 1, 3);                  // [hd, T, H]
-            ggml_tensor * K  = ggml_permute(ctx, k, 0, 2, 1, 3);                  // [hd, T, H]
-            ggml_tensor * Vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));  // [T, hd, H]
-            ggml_tensor * kq = ggml_mul_mat(ctx, K, Q);                           // [T_k, T_q, H]
-            kq               = ggml_soft_max_ext(ctx, kq, eg.attn_mask, kq_scale, 0.0f);
-            ggml_tensor * o  = ggml_mul_mat(ctx, Vt, kq);                         // [hd, T_q, H]
-            o                = ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // [hd, H, T]
-            o                = ggml_reshape_2d(ctx, o, d, T);
-            o                = bd.linear(o, b.attn_out_w, b.attn_out_b);
+            ggml_tensor * o = nullptr;
+            if (cfg.use_flash) {
+                ggml_tensor * Q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));   // [hd, T, H]
+                ggml_tensor * K = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));   // [hd, T, H]
+                ggml_tensor * V = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));   // [hd, T, H]
+                o               = ggml_flash_attn_ext(ctx, Q, K, V, attn_mask_fa, kq_scale, 0.0f, 0.0f);
+                o               = ggml_reshape_2d(ctx, o, d, T);                      // already [hd, H, T]
+            } else {
+                ggml_tensor * Q  = ggml_permute(ctx, q, 0, 2, 1, 3);                  // [hd, T, H]
+                ggml_tensor * K  = ggml_permute(ctx, k, 0, 2, 1, 3);                  // [hd, T, H]
+                ggml_tensor * Vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));  // [T, hd, H]
+                ggml_tensor * kq = ggml_mul_mat(ctx, K, Q);                           // [T_k, T_q, H]
+                kq               = ggml_soft_max_ext(ctx, kq, eg.attn_mask, kq_scale, 0.0f);
+                o                = ggml_mul_mat(ctx, Vt, kq);                         // [hd, T_q, H]
+                o                = ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // [hd, H, T]
+                o                = ggml_reshape_2d(ctx, o, d, T);
+            }
+            o = bd.linear(o, b.attn_out_w, b.attn_out_b);
             if (det) {
                 bd.dump(o, P + ".attn.out");
             }
@@ -556,13 +585,25 @@ void fill_encoder_inputs(const EncoderGraph & eg,
     }
     const int T = eg.T_full;
     if (eg.attn_mask != nullptr) {
-        std::vector<float> v(static_cast<size_t>(T) * T, 0.0f);
-        for (int q = 0; q < T; ++q) {
-            for (int k = eg.T_valid; k < T; ++k) {
-                v[static_cast<size_t>(q) * T + k] = -INFINITY;
+        if (eg.attn_mask->type == GGML_TYPE_F16) {
+            const ggml_fp16_t        zero = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t        ninf = ggml_fp32_to_fp16(-INFINITY);
+            std::vector<ggml_fp16_t> v(static_cast<size_t>(T) * T, zero);
+            for (int q = 0; q < T; ++q) {
+                for (int k = eg.T_valid; k < T; ++k) {
+                    v[static_cast<size_t>(q) * T + k] = ninf;
+                }
             }
+            ggml_backend_tensor_set(eg.attn_mask, v.data(), 0, v.size() * sizeof(ggml_fp16_t));
+        } else {
+            std::vector<float> v(static_cast<size_t>(T) * T, 0.0f);
+            for (int q = 0; q < T; ++q) {
+                for (int k = eg.T_valid; k < T; ++k) {
+                    v[static_cast<size_t>(q) * T + k] = -INFINITY;
+                }
+            }
+            ggml_backend_tensor_set(eg.attn_mask, v.data(), 0, v.size() * sizeof(float));
         }
-        ggml_backend_tensor_set(eg.attn_mask, v.data(), 0, v.size() * sizeof(float));
     }
     if (eg.conv_mask != nullptr) {
         std::vector<float> v(static_cast<size_t>(T), 0.0f);
@@ -571,15 +612,28 @@ void fill_encoder_inputs(const EncoderGraph & eg,
         }
         ggml_backend_tensor_set(eg.conv_mask, v.data(), 0, v.size() * sizeof(float));
     }
-    std::vector<float> c, s;
-    rope_tables(hp.enc_rope_theta, hp.enc_head_dim, 0, T, c, s);
-    ggml_backend_tensor_set(eg.rope_cos, c.data(), 0, c.size() * sizeof(float));
-    ggml_backend_tensor_set(eg.rope_sin, s.data(), 0, s.size() * sizeof(float));
-    if (cos_keep != nullptr) {
-        *cos_keep = std::move(c);
+    if (eg.rope_pos != nullptr) {
+        std::vector<int32_t> pos(static_cast<size_t>(T));
+        for (int t = 0; t < T; ++t) {
+            pos[static_cast<size_t>(t)] = t;
+        }
+        ggml_backend_tensor_set(eg.rope_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
     }
-    if (sin_keep != nullptr) {
-        *sin_keep = std::move(s);
+    if (eg.rope_cos != nullptr || cos_keep != nullptr || sin_keep != nullptr) {
+        std::vector<float> c, s;
+        rope_tables(hp.enc_rope_theta, hp.enc_head_dim, 0, T, c, s);
+        if (eg.rope_cos != nullptr) {
+            ggml_backend_tensor_set(eg.rope_cos, c.data(), 0, c.size() * sizeof(float));
+        }
+        if (eg.rope_sin != nullptr) {
+            ggml_backend_tensor_set(eg.rope_sin, s.data(), 0, s.size() * sizeof(float));
+        }
+        if (cos_keep != nullptr) {
+            *cos_keep = std::move(c);
+        }
+        if (sin_keep != nullptr) {
+            *sin_keep = std::move(s);
+        }
     }
 }
 

@@ -21,6 +21,7 @@
 #include "transcribe-batch-util.h"
 #include "transcribe-debug.h"
 #include "transcribe-env.h"
+#include "transcribe-flash-policy.h"
 #include "transcribe-load-common.h"
 #include "transcribe-loader.h"
 #include "transcribe-log.h"
@@ -595,6 +596,28 @@ bool primary_is_cpu(const CohereV2Model * m) {
     return m->plan.primary_kind == transcribe::BackendKind::Cpu;
 }
 
+bool backend_supports_flash_attn(ggml_backend_t backend, int head_dim, int n_heads, int n_kv_heads, ggml_type kv_type) {
+    if (backend == nullptr || head_dim <= 0 || n_heads <= 0 || n_kv_heads <= 0 || (n_heads % n_kv_heads) != 0) {
+        return false;
+    }
+    ggml_init_params ip{};
+    ip.mem_size        = 8 * ggml_tensor_overhead() + 256;
+    ip.mem_buffer      = nullptr;
+    ip.no_alloc        = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        return false;
+    }
+    ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, 1, n_heads, 1);
+    ggml_tensor * k    = ggml_new_tensor_4d(ctx, kv_type, head_dim, 16, n_kv_heads, 1);
+    ggml_tensor * v    = ggml_new_tensor_4d(ctx, kv_type, head_dim, 16, n_kv_heads, 1);
+    ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 16, 1, 1, 1);
+    ggml_tensor * fa   = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, 0.0f, 0.0f);
+    const bool    ok   = ggml_backend_supports_op(backend, fa);
+    ggml_free(ctx);
+    return ok;
+}
+
 transcribe_status new_compute_ctx(CohereV2Session * s, size_t n_tensors, size_t graph_size) {
     if (s->compute_ctx != nullptr) {
         ggml_free(s->compute_ctx);
@@ -743,7 +766,14 @@ transcribe_status encode_piece(CohereV2Session *     s,
         cfg.gpu = cfg.metal || k == BackendKind::Vulkan || k == BackendKind::Cuda || k == BackendKind::Rocm ||
                   k == BackendKind::Sycl || k == BackendKind::OtherGpu;
     }
-    cfg.dw_direct   = cfg.gpu || m->quantized_weights;
+    cfg.dw_direct = cfg.gpu || m->quantized_weights;
+    {
+        bool enc_flash        = cfg.gpu && backend_supports_flash_attn(m->plan.primary, hp.enc_head_dim, hp.enc_n_heads,
+                                                                       hp.enc_n_heads, GGML_TYPE_F32);
+        bool dec_flash_unused = false;
+        transcribe::flash::apply_env_overrides(enc_flash, dec_flash_unused);
+        cfg.use_flash = enc_flash;
+    }
     EncoderGraph eg = build_encoder_graph(s->compute_ctx, m->weights, hp, cfg);
     out.T_full      = eg.T_full;
     out.T_valid     = eg.T_valid;
@@ -828,7 +858,8 @@ struct DecodeRequest {
     bool                         long_form = false;
 };
 
-KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type) {
+KvCache *
+ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type, bool flash_layout) {
     if (s->caches.size() <= idx) {
         s->caches.resize(idx + 1);
     }
@@ -836,8 +867,8 @@ KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n
     if (!c) {
         c = std::make_unique<KvCache>();
     }
-    if (c->buffer == nullptr || c->n_ctx != n_ctx || c->T != T || c->type != type) {
-        if (!c->init(m->plan.primary, m->hparams, n_ctx, T, type)) {
+    if (c->buffer == nullptr || c->n_ctx != n_ctx || c->T != T || c->type != type || c->flash_layout != flash_layout) {
+        if (!c->init(m->plan.primary, m->hparams, n_ctx, T, type, flash_layout)) {
             return nullptr;
         }
     }
@@ -868,9 +899,16 @@ transcribe_status decode_streams(CohereV2Session *                    s,
     if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
         return st;
     }
+    bool enc_flash_unused = false;
+    bool dec_flash =
+        !primary_is_cpu(m) &&
+        backend_supports_flash_attn(m->plan.primary, hp.dec_head_dim, hp.dec_n_heads, hp.dec_n_kv_heads, req.kv_type) &&
+        backend_supports_flash_attn(m->plan.primary, hp.dec_head_dim, hp.dec_n_heads, hp.dec_n_heads, req.kv_type);
+    transcribe::flash::apply_env_overrides(enc_flash_unused, dec_flash);
+
     std::vector<DecStream> streams(B);
     for (int b = 0; b < B; ++b) {
-        KvCache * c = ensure_cache(s, m, static_cast<size_t>(b), req.cap, encs[b]->T_valid, req.kv_type);
+        KvCache * c = ensure_cache(s, m, static_cast<size_t>(b), req.cap, encs[b]->T_valid, req.kv_type, dec_flash);
         if (c == nullptr) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: KV cache allocation failed (out of memory)", kTag);
             return TRANSCRIBE_ERR_OOM;
@@ -910,6 +948,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         opt.force_vec_dot = force_for(P, B);
         opt.dumps_decoder = single && !req.long_form && req.dump >= DumpLevel::Decoder;
         opt.dumps_full    = single && !req.long_form && req.dump >= DumpLevel::Full;
+        opt.use_flash     = dec_flash;
         if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
             return st;
         }
@@ -975,6 +1014,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         DecodeOptions opt;
         opt.n_tok         = 1;
         opt.force_vec_dot = force_for(1, nb);
+        opt.use_flash     = dec_flash;
         DecodeGraph dg;
         if (static_steps) {
             // Self-attention spans a power-of-two window (>= every active

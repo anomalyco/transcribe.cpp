@@ -47,6 +47,10 @@ struct EncoderConfig {
     // Pre-encode depthwise convs as ggml's direct op: on GPUs, and on the CPU
     // for quantized files only (BF16 / F16 / F32 keep the im2col form there).
     bool      dw_direct    = false;
+    // Fused ggml_flash_attn_ext self-attention when supported by the primary
+    // backend (e.g. nano hd=96 on Metal; 2B hd=160 lacks a Metal FA kernel and
+    // stays on GPU mul_mat). CPU keeps the manual F32 parity path by default.
+    bool      use_flash    = false;
 };
 
 struct EncoderGraph {
@@ -54,8 +58,9 @@ struct EncoderGraph {
 
     // Inputs (host-filled after allocation).
     ggml_tensor *              mel_in    = nullptr;  // [T_mel, n_mels]
-    ggml_tensor *              rope_cos  = nullptr;  // [hd, T_full]
-    ggml_tensor *              rope_sin  = nullptr;  // [hd, T_full]
+    ggml_tensor *              rope_cos  = nullptr;  // [hd, T_full] (CPU unfused RoPE)
+    ggml_tensor *              rope_sin  = nullptr;  // [hd, T_full] (CPU unfused RoPE)
+    ggml_tensor *              rope_pos  = nullptr;  // [T_full] i32 (GPU fused ggml_rope_ext)
     ggml_tensor *              attn_mask = nullptr;  // [T_full, T_full] or null (no padding frame)
     ggml_tensor *              conv_mask = nullptr;  // [1, T_full] or null
     // Subsampling time masks [1, T_stage, 1, 1] (null when the stage has no

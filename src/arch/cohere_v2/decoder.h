@@ -72,6 +72,10 @@ struct DecodeOptions {
     // every stream's n_past + 1 and rebuilds the step graph when it grows; the
     // rows past n_past are masked, so only the reduction length changes.
     int  static_window = 0;
+    // Fused ggml_flash_attn_ext for self- and cross-attention. Requires every
+    // stream's KvCache to be initialized with flash_layout == true
+    // (non-transposed V [hd, n_ctx/T, H, L]).
+    bool use_flash     = false;
 };
 
 struct DecodeGraph {

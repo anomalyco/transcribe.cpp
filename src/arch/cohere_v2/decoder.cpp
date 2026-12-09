@@ -18,7 +18,12 @@
 
 namespace transcribe::cohere_v2 {
 
-bool KvCache::init(ggml_backend_t backend, const HParams & hp, int n_ctx_, int T_, ggml_type type_) {
+bool KvCache::init(ggml_backend_t  backend,
+                   const HParams & hp,
+                   int             n_ctx_,
+                   int             T_,
+                   ggml_type       type_,
+                   bool            flash_layout_) {
     free();
     ggml_init_params ip{};
     ip.mem_size   = 8 * ggml_tensor_overhead() + 256;
@@ -31,9 +36,11 @@ bool KvCache::init(ggml_backend_t backend, const HParams & hp, int n_ctx_, int T
     const int64_t hd = hp.dec_head_dim;
     const int64_t L  = hp.dec_n_layers;
     self_k           = ggml_new_tensor_4d(ctx, type_, hd, n_ctx_, hp.dec_n_kv_heads, L);
-    self_v           = ggml_new_tensor_4d(ctx, type_, n_ctx_, hd, hp.dec_n_kv_heads, L);
+    self_v           = flash_layout_ ? ggml_new_tensor_4d(ctx, type_, hd, n_ctx_, hp.dec_n_kv_heads, L) :
+                                       ggml_new_tensor_4d(ctx, type_, n_ctx_, hd, hp.dec_n_kv_heads, L);
     cross_k          = ggml_new_tensor_4d(ctx, type_, hd, T_, hp.dec_n_heads, L);
-    cross_v          = ggml_new_tensor_4d(ctx, type_, T_, hd, hp.dec_n_heads, L);
+    cross_v          = flash_layout_ ? ggml_new_tensor_4d(ctx, type_, hd, T_, hp.dec_n_heads, L) :
+                                       ggml_new_tensor_4d(ctx, type_, T_, hd, hp.dec_n_heads, L);
     ggml_set_name(self_k, "dec.cache.self_k");
     ggml_set_name(self_v, "dec.cache.self_v");
     ggml_set_name(cross_k, "dec.cache.cross_k");
@@ -45,9 +52,10 @@ bool KvCache::init(ggml_backend_t backend, const HParams & hp, int n_ctx_, int T
         return false;
     }
     ggml_backend_buffer_clear(buffer, 0);
-    n_ctx = n_ctx_;
-    T     = T_;
-    type  = type_;
+    n_ctx        = n_ctx_;
+    T            = T_;
+    type         = type_;
+    flash_layout = flash_layout_;
     return true;
 }
 
@@ -61,6 +69,7 @@ void KvCache::free() {
         ctx = nullptr;
     }
     self_k = self_v = cross_k = cross_v = nullptr;
+    flash_layout                        = false;
     n_ctx = T = 0;
 }
 
@@ -100,10 +109,16 @@ CrossKvGraph build_cross_kv_graph(ggml_context * ctx, const Weights & w, const H
         ggml_tensor * kdst = ggml_view_3d(ctx, cache.cross_k, hd, T, H, cache.cross_k->nb[1], cache.cross_k->nb[2],
                                           static_cast<size_t>(l) * cache.cross_k->nb[3]);
         ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), kdst));
-        ggml_tensor * v    = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.cross_v_w, cg.enc_in), hd, H, T);
-        ggml_tensor * vdst = ggml_view_3d(ctx, cache.cross_v, T, hd, H, cache.cross_v->nb[1], cache.cross_v->nb[2],
-                                          static_cast<size_t>(l) * cache.cross_v->nb[3]);
-        ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, ggml_permute(ctx, v, 1, 2, 0, 3), vdst));
+        ggml_tensor * v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.cross_v_w, cg.enc_in), hd, H, T);
+        if (cache.flash_layout) {
+            ggml_tensor * vdst = ggml_view_3d(ctx, cache.cross_v, hd, T, H, cache.cross_v->nb[1], cache.cross_v->nb[2],
+                                              static_cast<size_t>(l) * cache.cross_v->nb[3]);
+            ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), vdst));
+        } else {
+            ggml_tensor * vdst = ggml_view_3d(ctx, cache.cross_v, T, hd, H, cache.cross_v->nb[1], cache.cross_v->nb[2],
+                                              static_cast<size_t>(l) * cache.cross_v->nb[3]);
+            ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, ggml_permute(ctx, v, 1, 2, 0, 3), vdst));
+        }
     }
     return cg;
 }
@@ -141,16 +156,21 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
     dg.tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
     ggml_set_name(dg.tokens, "dec.tokens");
     ggml_set_input(dg.tokens);
-    dg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, R);
-    dg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, R);
-    ggml_set_name(dg.rope_cos, "dec.rope.cos");
-    ggml_set_name(dg.rope_sin, "dec.rope.sin");
-    ggml_set_input(dg.rope_cos);
-    ggml_set_input(dg.rope_sin);
-    ggml_tensor * cos3 = ggml_reshape_3d(ctx, dg.rope_cos, hd, 1, R);
-    ggml_tensor * sin3 = ggml_reshape_3d(ctx, dg.rope_sin, hd, 1, R);
+    ggml_tensor *   cos3      = nullptr;
+    ggml_tensor *   sin3      = nullptr;
+    const ggml_type mask_type = opt.use_flash ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    if (opt.static_kv == 0) {
+        dg.rope_cos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, R);
+        dg.rope_sin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, R);
+        ggml_set_name(dg.rope_cos, "dec.rope.cos");
+        ggml_set_name(dg.rope_sin, "dec.rope.sin");
+        ggml_set_input(dg.rope_cos);
+        ggml_set_input(dg.rope_sin);
+        cos3 = ggml_reshape_3d(ctx, dg.rope_cos, hd, 1, R);
+        sin3 = ggml_reshape_3d(ctx, dg.rope_sin, hd, 1, R);
+    }
     if (n > 1) {
-        dg.causal_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, streams[0].n_past + n, n);
+        dg.causal_mask = ggml_new_tensor_2d(ctx, mask_type, streams[0].n_past + n, n);
         ggml_set_name(dg.causal_mask, "dec.causal_mask");
         ggml_set_input(dg.causal_mask);
     }
@@ -159,15 +179,17 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
         ggml_set_input(dg.rope_pos);
         for (int s = 0; s < B; ++s) {
             ggml_tensor * ki = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
-            ggml_tensor * vi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(hd) * Hkv);
             const int     nc = streams[s].cache->n_ctx;
             const int     wn = opt.static_window > 0 ? std::min(opt.static_window, nc) : nc;
-            ggml_tensor * km = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, wn, 1);
+            ggml_tensor * km = ggml_new_tensor_2d(ctx, mask_type, wn, 1);
             ggml_set_input(ki);
-            ggml_set_input(vi);
             ggml_set_input(km);
             dg.k_idx.push_back(ki);
-            dg.v_idx.push_back(vi);
+            if (!opt.use_flash) {
+                ggml_tensor * vi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(hd) * Hkv);
+                ggml_set_input(vi);
+                dg.v_idx.push_back(vi);
+            }
             dg.kv_mask.push_back(km);
         }
     }
@@ -234,40 +256,64 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
                 ggml_tensor * K    = nullptr;
                 ggml_tensor * V    = nullptr;
                 if (opt.static_kv > 0) {
-                    // Write the new K row / V column at the input indices,
-                    // then attend over the first W cache rows (the static
-                    // window, masked beyond n_past).
+                    // Write the new K row (and V row for flash, or V column for
+                    // manual) at the input indices, then attend over the first
+                    // W cache rows (the static window, masked beyond n_past).
                     const int     N  = c.n_ctx;
                     ggml_tensor * kl = ggml_view_3d(ctx, c.self_k, hd, N, Hkv, c.self_k->nb[1], c.self_k->nb[2], loff);
-                    ggml_tensor * vl = ggml_view_2d(ctx, c.self_v, 1, static_cast<int64_t>(N) * hd * Hkv,
-                                                    ggml_element_size(c.self_v), voff);
                     ggml_tensor * kw = ggml_set_rows(ctx, kl, ggml_reshape_3d(ctx, ks, hd, 1, Hkv), dg.k_idx[s]);
-                    ggml_tensor * vw = ggml_set_rows(
-                        ctx, vl, ggml_reshape_2d(ctx, vs, 1, static_cast<int64_t>(hd) * Hkv), dg.v_idx[s]);
-                    const int W = opt.static_window > 0 ? std::min(opt.static_window, N) : N;
-                    K           = W == N ? kw : ggml_view_3d(ctx, kw, hd, W, Hkv, kw->nb[1], kw->nb[2], 0);
-                    V           = ggml_view_3d(ctx, vw, W, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2], 0);
+                    const int     W  = opt.static_window > 0 ? std::min(opt.static_window, N) : N;
+                    K                = W == N ? kw : ggml_view_3d(ctx, kw, hd, W, Hkv, kw->nb[1], kw->nb[2], 0);
+                    if (opt.use_flash) {
+                        ggml_tensor * vl =
+                            ggml_view_3d(ctx, c.self_v, hd, N, Hkv, c.self_v->nb[1], c.self_v->nb[2], voff);
+                        ggml_tensor * vw = ggml_set_rows(ctx, vl, ggml_reshape_3d(ctx, vs, hd, 1, Hkv), dg.k_idx[s]);
+                        V                = W == N ? vw : ggml_view_3d(ctx, vw, hd, W, Hkv, vw->nb[1], vw->nb[2], 0);
+                    } else {
+                        ggml_tensor * vl = ggml_view_2d(ctx, c.self_v, 1, static_cast<int64_t>(N) * hd * Hkv,
+                                                        ggml_element_size(c.self_v), voff);
+                        ggml_tensor * vw = ggml_set_rows(
+                            ctx, vl, ggml_reshape_2d(ctx, vs, 1, static_cast<int64_t>(hd) * Hkv), dg.v_idx[s]);
+                        V = ggml_view_3d(ctx, vw, W, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2], 0);
+                    }
                 } else {
                     ggml_tensor * kdst = ggml_view_3d(ctx, c.self_k, hd, n, Hkv, c.self_k->nb[1], c.self_k->nb[2],
                                                       loff + static_cast<size_t>(p) * c.self_k->nb[1]);
-                    ggml_tensor * vdst = ggml_view_3d(ctx, c.self_v, n, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2],
-                                                      voff + static_cast<size_t>(p) * c.self_v->nb[0]);
                     ggml_build_forward_expand(dg.graph, ggml_cpy(ctx, ggml_permute(ctx, ks, 0, 2, 1, 3), kdst));
-                    ggml_build_forward_expand(dg.graph, ggml_cpy(ctx, ggml_permute(ctx, vs, 1, 2, 0, 3), vdst));
                     const int n_kv = p + n;
                     K              = ggml_view_3d(ctx, c.self_k, hd, n_kv, Hkv, c.self_k->nb[1], c.self_k->nb[2], loff);
-                    V              = ggml_view_3d(ctx, c.self_v, n_kv, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2], voff);
+                    if (opt.use_flash) {
+                        ggml_tensor * vdst = ggml_view_3d(ctx, c.self_v, hd, n, Hkv, c.self_v->nb[1], c.self_v->nb[2],
+                                                          voff + static_cast<size_t>(p) * c.self_v->nb[1]);
+                        ggml_build_forward_expand(dg.graph, ggml_cpy(ctx, ggml_permute(ctx, vs, 0, 2, 1, 3), vdst));
+                        V = ggml_view_3d(ctx, c.self_v, hd, n_kv, Hkv, c.self_v->nb[1], c.self_v->nb[2], voff);
+                    } else {
+                        ggml_tensor * vdst = ggml_view_3d(ctx, c.self_v, n, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2],
+                                                          voff + static_cast<size_t>(p) * c.self_v->nb[0]);
+                        ggml_build_forward_expand(dg.graph, ggml_cpy(ctx, ggml_permute(ctx, vs, 1, 2, 0, 3), vdst));
+                        V = ggml_view_3d(ctx, c.self_v, n_kv, hd, Hkv, c.self_v->nb[1], c.self_v->nb[2], voff);
+                    }
                 }
-                ggml_tensor * qs = ggml_view_3d(ctx, q, hd, H, n, q->nb[1], q->nb[2], s * n * q->nb[2]);
-                ggml_tensor * Q  = ggml_permute(ctx, qs, 0, 2, 1, 3);  // [hd, n, H]
-                // GQA: mul_mat broadcasts K / V over ne2 (q head h -> kv head
-                // h / (H / Hkv)), as repeat_kv.
-                ggml_tensor * kq = ggml_mul_mat(ctx, K, Q);  // [n_kv, n, H]
-                kq = ggml_soft_max_ext(ctx, kq, opt.static_kv > 0 ? dg.kv_mask[s] : dg.causal_mask, kq_scale, 0.0f);
-                ggml_tensor * o = ggml_mul_mat(ctx, V, kq);  // [hd, n, H]
-                // [hd, n, H] -> [hd, H, n]; with n == 1 the bytes already are
-                // in that order (the copy would be the identity).
-                o               = n == 1 ? o : ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));
+                ggml_tensor * qs   = ggml_view_3d(ctx, q, hd, H, n, q->nb[1], q->nb[2], s * n * q->nb[2]);
+                ggml_tensor * Q    = ggml_permute(ctx, qs, 0, 2, 1, 3);  // [hd, n, H]
+                ggml_tensor * mask = opt.static_kv > 0 ? dg.kv_mask[s] : dg.causal_mask;
+                ggml_tensor * o    = nullptr;
+                if (opt.use_flash) {
+                    // GQA-native fused attention; output is already [hd, H, n].
+                    if (n > 1) {
+                        Q = ggml_cont(ctx, Q);
+                    }
+                    o = ggml_flash_attn_ext(ctx, Q, K, V, mask, kq_scale, 0.0f, 0.0f);
+                } else {
+                    // GQA: mul_mat broadcasts K / V over ne2 (q head h -> kv head
+                    // h / (H / Hkv)), as repeat_kv.
+                    ggml_tensor * kq = ggml_mul_mat(ctx, K, Q);   // [n_kv, n, H]
+                    kq               = ggml_soft_max_ext(ctx, kq, mask, kq_scale, 0.0f);
+                    o                = ggml_mul_mat(ctx, V, kq);  // [hd, n, H]
+                    // [hd, n, H] -> [hd, H, n]; with n == 1 the bytes already are
+                    // in that order (the copy would be the identity).
+                    o                = n == 1 ? o : ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));
+                }
                 outs.push_back(ggml_reshape_2d(ctx, o, static_cast<int64_t>(H) * hd, n));
             }
             ggml_tensor * att = act(concat_streams(outs));
@@ -286,14 +332,24 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
                 const int     T  = c.T;
                 ggml_tensor * Kc = ggml_view_3d(ctx, c.cross_k, hd, T, H, c.cross_k->nb[1], c.cross_k->nb[2],
                                                 static_cast<size_t>(l) * c.cross_k->nb[3]);
-                ggml_tensor * Vc = ggml_view_3d(ctx, c.cross_v, T, hd, H, c.cross_v->nb[1], c.cross_v->nb[2],
-                                                static_cast<size_t>(l) * c.cross_v->nb[3]);
                 ggml_tensor * qs = ggml_view_3d(ctx, q, hd, H, n, q->nb[1], q->nb[2], s * n * q->nb[2]);
                 ggml_tensor * Q  = ggml_permute(ctx, qs, 0, 2, 1, 3);
-                ggml_tensor * kq = ggml_mul_mat(ctx, Kc, Q);                                       // [T, n, H]
-                kq               = ggml_soft_max_ext(ctx, kq, nullptr, kq_scale, 0.0f);
-                ggml_tensor * o  = ggml_mul_mat(ctx, Vc, kq);                                      // [hd, n, H]
-                o                = n == 1 ? o : ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // see self-attention
+                ggml_tensor * o  = nullptr;
+                if (opt.use_flash) {
+                    ggml_tensor * Vc = ggml_view_3d(ctx, c.cross_v, hd, T, H, c.cross_v->nb[1], c.cross_v->nb[2],
+                                                    static_cast<size_t>(l) * c.cross_v->nb[3]);
+                    if (n > 1) {
+                        Q = ggml_cont(ctx, Q);
+                    }
+                    o = ggml_flash_attn_ext(ctx, Q, Kc, Vc, nullptr, kq_scale, 0.0f, 0.0f);
+                } else {
+                    ggml_tensor * Vc = ggml_view_3d(ctx, c.cross_v, T, hd, H, c.cross_v->nb[1], c.cross_v->nb[2],
+                                                    static_cast<size_t>(l) * c.cross_v->nb[3]);
+                    ggml_tensor * kq = ggml_mul_mat(ctx, Kc, Q);                        // [T, n, H]
+                    kq               = ggml_soft_max_ext(ctx, kq, nullptr, kq_scale, 0.0f);
+                    o                = ggml_mul_mat(ctx, Vc, kq);                       // [hd, n, H]
+                    o = n == 1 ? o : ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // see self-attention
+                }
                 outs.push_back(ggml_reshape_2d(ctx, o, static_cast<int64_t>(H) * hd, n));
             }
             ggml_tensor * att = act(concat_streams(outs));
@@ -355,15 +411,27 @@ void fill_decode_inputs(const DecodeGraph &            dg,
     ggml_backend_tensor_set(dg.rope_cos, cs.data(), 0, cs.size() * sizeof(float));
     ggml_backend_tensor_set(dg.rope_sin, sn.data(), 0, sn.size() * sizeof(float));
     if (dg.causal_mask != nullptr) {
-        const int          p    = streams[0].n_past;
-        const int          n_kv = p + n_tok;
-        std::vector<float> m(static_cast<size_t>(n_kv) * n_tok);
-        for (int q = 0; q < n_tok; ++q) {
-            for (int k = 0; k < n_kv; ++k) {
-                m[static_cast<size_t>(q) * n_kv + k] = (k <= p + q) ? 0.0f : -INFINITY;
+        const int p    = streams[0].n_past;
+        const int n_kv = p + n_tok;
+        if (dg.causal_mask->type == GGML_TYPE_F16) {
+            const ggml_fp16_t        zero = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t        ninf = ggml_fp32_to_fp16(-INFINITY);
+            std::vector<ggml_fp16_t> m(static_cast<size_t>(n_kv) * n_tok);
+            for (int q = 0; q < n_tok; ++q) {
+                for (int k = 0; k < n_kv; ++k) {
+                    m[static_cast<size_t>(q) * n_kv + k] = (k <= p + q) ? zero : ninf;
+                }
             }
+            ggml_backend_tensor_set(dg.causal_mask, m.data(), 0, m.size() * sizeof(ggml_fp16_t));
+        } else {
+            std::vector<float> m(static_cast<size_t>(n_kv) * n_tok);
+            for (int q = 0; q < n_tok; ++q) {
+                for (int k = 0; k < n_kv; ++k) {
+                    m[static_cast<size_t>(q) * n_kv + k] = (k <= p + q) ? 0.0f : -INFINITY;
+                }
+            }
+            ggml_backend_tensor_set(dg.causal_mask, m.data(), 0, m.size() * sizeof(float));
         }
-        ggml_backend_tensor_set(dg.causal_mask, m.data(), 0, m.size() * sizeof(float));
     }
 }
 
@@ -380,23 +448,38 @@ void fill_static_step_inputs(const DecodeGraph &            dg,
     }
     ggml_backend_tensor_set(dg.tokens, tokens.data(), 0, tokens.size() * sizeof(int32_t));
     ggml_backend_tensor_set(dg.rope_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
-    std::vector<int64_t> vi(static_cast<size_t>(hd) * Hkv);
+    std::vector<int64_t> vi;
+    if (!dg.v_idx.empty()) {
+        vi.resize(static_cast<size_t>(hd) * Hkv);
+    }
     for (int s = 0; s < B; ++s) {
         const int     p = streams[s].n_past;
         const int     N = streams[s].cache->n_ctx;
         const int64_t k = p;
         ggml_backend_tensor_set(dg.k_idx[s], &k, 0, sizeof(k));
-        // self_v [n_ctx, hd, Hkv]: element (p, j) at p + n_ctx * j.
-        for (size_t j = 0; j < vi.size(); ++j) {
-            vi[j] = p + static_cast<int64_t>(N) * static_cast<int64_t>(j);
+        if (!dg.v_idx.empty()) {
+            // self_v [n_ctx, hd, Hkv]: element (p, j) at p + n_ctx * j.
+            for (size_t j = 0; j < vi.size(); ++j) {
+                vi[j] = p + static_cast<int64_t>(N) * static_cast<int64_t>(j);
+            }
+            ggml_backend_tensor_set(dg.v_idx[s], vi.data(), 0, vi.size() * sizeof(int64_t));
         }
-        ggml_backend_tensor_set(dg.v_idx[s], vi.data(), 0, vi.size() * sizeof(int64_t));
-        const int          W = static_cast<int>(dg.kv_mask[s]->ne[0]);  // the static window
-        std::vector<float> m(static_cast<size_t>(W));
-        for (int i = 0; i < W; ++i) {
-            m[static_cast<size_t>(i)] = (i <= p) ? 0.0f : -INFINITY;
+        const int W = static_cast<int>(dg.kv_mask[s]->ne[0]);  // the static window
+        if (dg.kv_mask[s]->type == GGML_TYPE_F16) {
+            const ggml_fp16_t        zero = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t        ninf = ggml_fp32_to_fp16(-INFINITY);
+            std::vector<ggml_fp16_t> m(static_cast<size_t>(W));
+            for (int i = 0; i < W; ++i) {
+                m[static_cast<size_t>(i)] = (i <= p) ? zero : ninf;
+            }
+            ggml_backend_tensor_set(dg.kv_mask[s], m.data(), 0, m.size() * sizeof(ggml_fp16_t));
+        } else {
+            std::vector<float> m(static_cast<size_t>(W));
+            for (int i = 0; i < W; ++i) {
+                m[static_cast<size_t>(i)] = (i <= p) ? 0.0f : -INFINITY;
+            }
+            ggml_backend_tensor_set(dg.kv_mask[s], m.data(), 0, m.size() * sizeof(float));
         }
-        ggml_backend_tensor_set(dg.kv_mask[s], m.data(), 0, m.size() * sizeof(float));
     }
 }
 
