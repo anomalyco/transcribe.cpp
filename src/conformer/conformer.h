@@ -321,8 +321,8 @@ ggml_tensor * conv_1d_f32(ggml_context * ctx,
                           int            padding,
                           int            dilation);
 
-// f32-friendly 2D depthwise conv. Use instead of ggml_conv_2d_dw /
-// ggml_conv_2d_dw_direct for fp32 kernels on Metal (see conformer.cpp).
+// f32-friendly 2D depthwise conv (im2col fallback; see conformer.cpp).
+// Prefer conv_2d_dw_direct_f32 for performance on all backends including Metal.
 ggml_tensor * conv_2d_dw_f32(ggml_context * ctx,
                              ggml_tensor *  kernel,
                              ggml_tensor *  data,

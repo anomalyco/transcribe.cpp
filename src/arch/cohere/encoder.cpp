@@ -15,7 +15,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 
 namespace transcribe::cohere {
 
@@ -23,15 +22,15 @@ namespace {
 
 namespace conf = transcribe::conformer;
 
-// Depthwise dispatch policy: direct ggml_conv_2d_dw_direct on Vulkan/CUDA/CPU
-// (native kernels; avoids single-threaded IC=1 im2col_f32 on CPU), im2col + mul_mat
-// on Metal. See the ConvPolicy comment in conformer.h for why the two dw sites
-// share one detect result.
+// Depthwise dispatch policy: direct ggml_conv_2d_dw_direct on every backend
+// (CPU, Metal, CUDA, and Vulkan all implement native GGML_OP_CONV_2D_DW in
+// vendored ggml; avoids single-threaded IC=1 im2col_f32 on CPU and the large
+// im2col scratch/traffic on GPU). See the ConvPolicy comment in conformer.h
+// for why the two dw sites share one detect result.
 bool detect_direct_dw(const char * backend) {
-    const bool backend_default =
-        backend != nullptr && (std::strstr(backend, "Vulkan") != nullptr || std::strstr(backend, "CUDA") != nullptr ||
-                               std::strstr(backend, "CPU") != nullptr);
-    return conf::resolve_conv_direct("TRANSCRIBE_CONV_DIRECT_DW", "TRANSCRIBE_CONV_NO_DIRECT_DW", backend_default);
+    (void) backend;
+    return conf::resolve_conv_direct("TRANSCRIBE_CONV_DIRECT_DW", "TRANSCRIBE_CONV_NO_DIRECT_DW",
+                                     /*backend_default=*/true);
 }
 
 // ----- Views ------------------------------------------------------

@@ -176,12 +176,13 @@ ggml_tensor * conv_1d_f32(ggml_context * ctx,
 }
 
 // f32-friendly 2D depthwise conv (mirrors ggml_conv_2d_dw but passes the
-// kernel's real type to im2col). CANONICAL Metal conv-quirk note: vendored
-// ggml's ggml_conv_2d_dw hardcodes F16 im2col, which routes the matmul to
-// a `kernel_mul_mv_f32_f16_short` Metal kernel that isn't compiled in;
-// forcing f32 lands on the available `kernel_mul_mv_f32_f32_short`. The
-// alternative ggml_conv_2d_dw_direct can't help: its CONV_2D_DW op is
-// unsupported on Metal, so the im2col + mul_mat path here is what works.
+// kernel's real type to im2col). Retained as the im2col fallback when callers
+// opt out of the direct op (e.g. TRANSCRIBE_CONV_NO_DIRECT_DW=1 or
+// reference-dtype parity paths): vendored ggml's ggml_conv_2d_dw hardcodes F16
+// im2col, which routes the matmul to `kernel_mul_mv_f32_f16_short` on Metal
+// (not compiled in); forcing `kernel->type` lands on `kernel_mul_mv_f32_f32_short`.
+// Vendored ggml implements native GGML_OP_CONV_2D_DW on Metal, CPU, CUDA, and
+// Vulkan, so prefer conv_2d_dw_direct_f32 / ggml_conv_2d_dw_direct when possible.
 ggml_tensor * conv_2d_dw_f32(ggml_context * ctx,
                              ggml_tensor *  kernel,  // [KW, KH, 1, C]
                              ggml_tensor *  data,    // [W, H, C, N]
@@ -211,8 +212,8 @@ ggml_tensor * conv_2d_dw_f32(ggml_context * ctx,
 // BF16-reference conformer (e.g. cohere) ships its depthwise kernels at F16,
 // so promote to F32 in-graph before any direct depthwise op. The depthwise
 // kernel is tiny, so the cast is negligible; F32 kernels pass through
-// untouched. Only the direct_dw path (CUDA/Vulkan) routes here — the im2col
-// fallback used on Metal/CPU takes the kernel's real type and is unaffected.
+// untouched. Only the direct_dw path routes here — the im2col fallback
+// (when direct_dw is disabled) takes the kernel's real type and is unaffected.
 static ggml_tensor * dw_kernel_for_direct(ggml_context * ctx, ggml_tensor * kernel) {
     if (kernel == nullptr || kernel->type == GGML_TYPE_F32) {
         return kernel;
