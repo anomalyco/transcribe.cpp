@@ -13,7 +13,7 @@ import ctypes as _c
 # Stable digest of the ABI surface below (structs, enums, macros, layout,
 # prototypes). A native provider package echoes this back so the API
 # package can reject an ABI-mismatched provider before dlopen.
-PUBLIC_HEADER_HASH = "0948e3f2a6ebc58b"
+PUBLIC_HEADER_HASH = "793c924b10ad1c29"
 
 # === enum constants ===
 TRANSCRIBE_OK = 0
@@ -86,6 +86,9 @@ TRANSCRIBE_TIMESTAMPS_AUTO = 1
 TRANSCRIBE_TIMESTAMPS_SEGMENT = 2
 TRANSCRIBE_TIMESTAMPS_WORD = 3
 TRANSCRIBE_TIMESTAMPS_TOKEN = 4
+TRANSCRIBE_ALLOWED_LANGUAGES_NONE = 0
+TRANSCRIBE_ALLOWED_LANGUAGES_PICK = 1
+TRANSCRIBE_ALLOWED_LANGUAGES_SCRIPT = 2
 TRANSCRIBE_KV_TYPE_AUTO = 0
 TRANSCRIBE_KV_TYPE_F32 = 1
 TRANSCRIBE_KV_TYPE_F16 = 2
@@ -261,8 +264,8 @@ transcribe_backend_init_params._fields_ = [("struct_size", _c.c_uint64), ("artif
 transcribe_device_info._fields_ = [("struct_size", _c.c_uint64), ("name", _c.c_char_p), ("description", _c.c_char_p), ("kind", _c.c_char_p), ("device_id", _c.c_char_p), ("memory_total", _c.c_uint64), ("memory_free", _c.c_uint64), ("device_type", _c.c_int), ("device_uuid", _c.c_char_p)]
 transcribe_model_load_params._fields_ = [("struct_size", _c.c_uint64), ("backend", _c.c_int), ("device", _c.c_void_p), ("no_mmap", _c.c_bool), ("metadata_only", _c.c_bool)]
 transcribe_session_params._fields_ = [("struct_size", _c.c_uint64), ("n_threads", _c.c_int), ("kv_type", _c.c_int), ("n_ctx", _c.c_int32)]
-transcribe_run_params._fields_ = [("struct_size", _c.c_uint64), ("task", _c.c_int), ("timestamps", _c.c_int), ("pnc", _c.c_int), ("itn", _c.c_int), ("diarize", _c.c_int), ("language", _c.c_char_p), ("target_language", _c.c_char_p), ("keep_special_tags", _c.c_bool), ("family", _c.POINTER(transcribe_ext)), ("spec_k_drafts", _c.c_int32), ("vocabulary", _c.POINTER(_c.c_char_p)), ("n_vocabulary", _c.c_int32), ("prompt", _c.c_char_p), ("prefix", _c.c_char_p), ("transcript_style", _c.c_int)]
-transcribe_capabilities._fields_ = [("struct_size", _c.c_uint64), ("native_sample_rate", _c.c_int32), ("n_languages", _c.c_int), ("languages", _c.POINTER(_c.c_char_p)), ("max_timestamp_kind", _c.c_int), ("supports_language_detect", _c.c_bool), ("supports_translate", _c.c_bool), ("supports_streaming", _c.c_bool), ("supports_spec_decode", _c.c_bool), ("max_audio_ms", _c.c_int64), ("n_translate_target_languages", _c.c_int), ("translate_target_languages", _c.POINTER(_c.c_char_p))]
+transcribe_run_params._fields_ = [("struct_size", _c.c_uint64), ("task", _c.c_int), ("timestamps", _c.c_int), ("pnc", _c.c_int), ("itn", _c.c_int), ("diarize", _c.c_int), ("language", _c.c_char_p), ("target_language", _c.c_char_p), ("keep_special_tags", _c.c_bool), ("family", _c.POINTER(transcribe_ext)), ("spec_k_drafts", _c.c_int32), ("vocabulary", _c.POINTER(_c.c_char_p)), ("n_vocabulary", _c.c_int32), ("prompt", _c.c_char_p), ("prefix", _c.c_char_p), ("transcript_style", _c.c_int), ("allowed_languages", _c.POINTER(_c.c_char_p)), ("n_allowed_languages", _c.c_int32), ("fallback_language", _c.c_char_p), ("min_allowed_mass", _c.c_float)]
+transcribe_capabilities._fields_ = [("struct_size", _c.c_uint64), ("native_sample_rate", _c.c_int32), ("n_languages", _c.c_int), ("languages", _c.POINTER(_c.c_char_p)), ("max_timestamp_kind", _c.c_int), ("supports_language_detect", _c.c_bool), ("supports_translate", _c.c_bool), ("supports_streaming", _c.c_bool), ("supports_spec_decode", _c.c_bool), ("max_audio_ms", _c.c_int64), ("n_translate_target_languages", _c.c_int), ("translate_target_languages", _c.POINTER(_c.c_char_p)), ("allowed_languages_mode", _c.c_int)]
 transcribe_session_limits._fields_ = [("struct_size", _c.c_uint64), ("effective_n_ctx", _c.c_int32), ("effective_max_audio_ms", _c.c_int64), ("max_kv_bytes", _c.c_int64)]
 transcribe_stream_params._fields_ = [("struct_size", _c.c_uint64), ("family", _c.POINTER(transcribe_ext)), ("commit_policy", _c.c_int), ("stable_prefix_agreement_n", _c.c_uint32)]
 transcribe_stream_update._fields_ = [("struct_size", _c.c_uint64), ("result_changed", _c.c_bool), ("is_final", _c.c_bool), ("revision", _c.c_int32), ("input_received_ms", _c.c_int64), ("audio_committed_ms", _c.c_int64), ("buffered_ms", _c.c_int64), ("committed_changed", _c.c_bool), ("tentative_changed", _c.c_bool)]
@@ -346,8 +349,8 @@ STRUCT_LAYOUT = {
     'transcribe_device_info': {'size': 72, 'align': 8, 'offsets': {'struct_size': 0, 'name': 8, 'description': 16, 'kind': 24, 'device_id': 32, 'memory_total': 40, 'memory_free': 48, 'device_type': 56, 'device_uuid': 64}},
     'transcribe_model_load_params': {'size': 32, 'align': 8, 'offsets': {'struct_size': 0, 'backend': 8, 'device': 16, 'no_mmap': 24, 'metadata_only': 25}},
     'transcribe_session_params': {'size': 24, 'align': 8, 'offsets': {'struct_size': 0, 'n_threads': 8, 'kv_type': 12, 'n_ctx': 16}},
-    'transcribe_run_params': {'size': 112, 'align': 8, 'offsets': {'struct_size': 0, 'task': 8, 'timestamps': 12, 'pnc': 16, 'itn': 20, 'diarize': 24, 'language': 32, 'target_language': 40, 'keep_special_tags': 48, 'family': 56, 'spec_k_drafts': 64, 'vocabulary': 72, 'n_vocabulary': 80, 'prompt': 88, 'prefix': 96, 'transcript_style': 104}},
-    'transcribe_capabilities': {'size': 56, 'align': 8, 'offsets': {'struct_size': 0, 'native_sample_rate': 8, 'n_languages': 12, 'languages': 16, 'max_timestamp_kind': 24, 'supports_language_detect': 28, 'supports_translate': 29, 'supports_streaming': 30, 'supports_spec_decode': 31, 'max_audio_ms': 32, 'n_translate_target_languages': 40, 'translate_target_languages': 48}},
+    'transcribe_run_params': {'size': 144, 'align': 8, 'offsets': {'struct_size': 0, 'task': 8, 'timestamps': 12, 'pnc': 16, 'itn': 20, 'diarize': 24, 'language': 32, 'target_language': 40, 'keep_special_tags': 48, 'family': 56, 'spec_k_drafts': 64, 'vocabulary': 72, 'n_vocabulary': 80, 'prompt': 88, 'prefix': 96, 'transcript_style': 104, 'allowed_languages': 112, 'n_allowed_languages': 120, 'fallback_language': 128, 'min_allowed_mass': 136}},
+    'transcribe_capabilities': {'size': 64, 'align': 8, 'offsets': {'struct_size': 0, 'native_sample_rate': 8, 'n_languages': 12, 'languages': 16, 'max_timestamp_kind': 24, 'supports_language_detect': 28, 'supports_translate': 29, 'supports_streaming': 30, 'supports_spec_decode': 31, 'max_audio_ms': 32, 'n_translate_target_languages': 40, 'translate_target_languages': 48, 'allowed_languages_mode': 56}},
     'transcribe_session_limits': {'size': 32, 'align': 8, 'offsets': {'struct_size': 0, 'effective_n_ctx': 8, 'effective_max_audio_ms': 16, 'max_kv_bytes': 24}},
     'transcribe_stream_params': {'size': 24, 'align': 8, 'offsets': {'struct_size': 0, 'family': 8, 'commit_policy': 16, 'stable_prefix_agreement_n': 20}},
     'transcribe_stream_update': {'size': 48, 'align': 8, 'offsets': {'struct_size': 0, 'result_changed': 8, 'is_final': 9, 'revision': 12, 'input_received_ms': 16, 'audio_committed_ms': 24, 'buffered_ms': 32, 'committed_changed': 40, 'tentative_changed': 41}},
@@ -413,6 +416,10 @@ def configure(lib):
     lib.transcribe_batch_get_token.argtypes = [_c.c_void_p, _c.c_int, _c.c_int, _c.POINTER(transcribe_token)]
     lib.transcribe_batch_get_word.restype = _c.c_int
     lib.transcribe_batch_get_word.argtypes = [_c.c_void_p, _c.c_int, _c.c_int, _c.POINTER(transcribe_word)]
+    lib.transcribe_batch_language_allowed_mass.restype = _c.c_float
+    lib.transcribe_batch_language_allowed_mass.argtypes = [_c.c_void_p, _c.c_int]
+    lib.transcribe_batch_language_fell_back.restype = _c.c_bool
+    lib.transcribe_batch_language_fell_back.argtypes = [_c.c_void_p, _c.c_int]
     lib.transcribe_batch_n_results.restype = _c.c_int
     lib.transcribe_batch_n_results.argtypes = [_c.c_void_p]
     lib.transcribe_batch_n_segments.restype = _c.c_int
@@ -535,6 +542,10 @@ def configure(lib):
     lib.transcribe_langid_session_params_init.argtypes = [_c.POINTER(transcribe_langid_session_params)]
     lib.transcribe_langid_set_abort_callback.restype = None
     lib.transcribe_langid_set_abort_callback.argtypes = [_c.c_void_p, _c.CFUNCTYPE(_c.c_bool, _c.c_void_p), _c.c_void_p]
+    lib.transcribe_language_allowed_mass.restype = _c.c_float
+    lib.transcribe_language_allowed_mass.argtypes = [_c.c_void_p]
+    lib.transcribe_language_fell_back.restype = _c.c_bool
+    lib.transcribe_language_fell_back.argtypes = [_c.c_void_p]
     lib.transcribe_log_set.restype = None
     lib.transcribe_log_set.argtypes = [_c.CFUNCTYPE(None, _c.c_int, _c.c_char_p, _c.c_void_p), _c.c_void_p]
     lib.transcribe_model_accepts_ext_kind.restype = _c.c_bool

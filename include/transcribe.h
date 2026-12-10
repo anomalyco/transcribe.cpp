@@ -507,6 +507,24 @@ typedef enum {
 } transcribe_timestamp_kind;
 
 /*
+ * How a model applies transcribe_run_params::allowed_languages when no
+ * language hint is given (transcribe_capabilities::allowed_languages_mode).
+ *
+ * NONE:   the list is ignored.
+ * PICK:   the model's own language decision is restricted to the list, then
+ *         the run decodes as if that language were the hint. The pick is
+ *         reported by transcribe_detected_language, its evidence by
+ *         transcribe_language_allowed_mass / transcribe_language_fell_back.
+ * SCRIPT: the model takes no language; output tokens in writing systems none
+ *         of the listed languages use are masked. No language is reported.
+ */
+typedef enum {
+    TRANSCRIBE_ALLOWED_LANGUAGES_NONE   = 0,
+    TRANSCRIBE_ALLOWED_LANGUAGES_PICK   = 1,
+    TRANSCRIBE_ALLOWED_LANGUAGES_SCRIPT = 2,
+} transcribe_allowed_languages_mode;
+
+/*
  * KV cache type for the encoder's flash-attention path.
  *
  * AUTO:  f16 when model weights are quantized, f32 when weights are f32.
@@ -1286,6 +1304,41 @@ TRANSCRIBE_API void transcribe_session_params_init(struct transcribe_session_par
  *              (TRANSCRIPT_PREFIX). Results hold only the continuation,
  *              except raw_text. An error when unsupported, and under
  *              INSTRUCT, batch or streaming.
+ *
+ * Restricting autodetection (appended after transcript_style; a caller built
+ * against an older header gets no restriction). Only applies when `language`
+ * is NULL or empty; with a hint these fields are ignored. How a model applies
+ * them is transcribe_capabilities::allowed_languages_mode:
+ *
+ * allowed_languages / n_allowed_languages: the languages the speaker uses,
+ *              e.g. {"en", "es"}. NULL / 0 = no restriction. A NULL list
+ *              with n > 0, a negative n, or a NULL entry is
+ *              TRANSCRIBE_ERR_INVALID_ARG. Codes match the model's own codes
+ *              by primary subtag, case-insensitively, so "en-US" selects a
+ *              model's "en" and "es" selects a model's "es-ES"; legacy
+ *              aliases fold together (iw/he, jw/jv, in/id, nb/no, fil/tl).
+ *              Codes the model does not know are ignored, so a caller may
+ *              pass the same list to every model.
+ *                PICK models choose only among the listed languages they
+ *                know (none known = no restriction) and then decode exactly
+ *                as if that language had been the hint; the choice is
+ *                reported by transcribe_detected_language.
+ *                SCRIPT models mask output tokens whose letters belong to a
+ *                writing system none of the listed languages uses. Latin,
+ *                digits, punctuation and whitespace are never masked. A
+ *                code the library cannot map to a writing system disables
+ *                the mask for that run. Nothing is reported.
+ *
+ * fallback_language: PICK only. Used instead of the best listed language
+ *              when the listed languages' share of the model's language
+ *              probability is below min_allowed_mass, or the audio is too
+ *              short to judge (under 250 ms). NULL = none (the best listed
+ *              language is kept). Ignored unless it matches a listed
+ *              language the model knows.
+ *
+ * min_allowed_mass: PICK only. The share below which fallback_language is
+ *              used. <= 0 (the default) selects the model's default
+ *              (whisper 0.7, cohere_v2 0.9, qwen3_asr 0.9).
  */
 struct transcribe_run_params {
     uint64_t struct_size;
@@ -1307,6 +1360,11 @@ struct transcribe_run_params {
     const char *         prefix;
 
     enum transcribe_transcript_style transcript_style;
+
+    const char * const * allowed_languages;
+    int32_t              n_allowed_languages;
+    const char *         fallback_language;
+    float                min_allowed_mass;
 };
 
 TRANSCRIBE_API void transcribe_run_params_init(struct transcribe_run_params * params);
@@ -1462,6 +1520,12 @@ struct transcribe_capabilities {
      */
     int                  n_translate_target_languages;
     const char * const * translate_target_languages;
+
+    /*
+     * allowed_languages_mode: how this model applies
+     * transcribe_run_params::allowed_languages (see there). NONE = ignored.
+     */
+    transcribe_allowed_languages_mode allowed_languages_mode;
 };
 
 TRANSCRIBE_API void transcribe_capabilities_init(struct transcribe_capabilities * out);
@@ -2632,6 +2696,23 @@ TRANSCRIBE_API int                       transcribe_n_tokens(const struct transc
  */
 TRANSCRIBE_API const char * transcribe_detected_language(const struct transcribe_session * session);
 
+/*
+ * Evidence behind a PICK model's restricted language choice on the most
+ * recent run (transcribe_run_params::allowed_languages):
+ *
+ *   transcribe_language_allowed_mass: the share of the model's language
+ *     probability (softmax over every language it scores) that fell on the
+ *     allowed languages, in [0, 1]. A low value means the speech is probably
+ *     in a language outside the list. NaN when no restricted pick ran (no
+ *     list, a hint was given, a SCRIPT or NONE model, or before any run).
+ *
+ *   transcribe_language_fell_back: true when the pick used
+ *     transcribe_run_params::fallback_language because the mass was below
+ *     min_allowed_mass or the audio was too short to judge.
+ */
+TRANSCRIBE_API float transcribe_language_allowed_mass(const struct transcribe_session * session);
+TRANSCRIBE_API bool  transcribe_language_fell_back(const struct transcribe_session * session);
+
 /* ----------------------------------------------------------------------- */
 /* Result accessors - per-item rows                                        */
 /* ----------------------------------------------------------------------- */
@@ -2855,6 +2936,10 @@ TRANSCRIBE_API transcribe_timestamp_kind
 transcribe_batch_returned_timestamp_kind(const struct transcribe_session * session, int i);
 
 TRANSCRIBE_API const char * transcribe_batch_detected_language(const struct transcribe_session * session, int i);
+
+/* Per-utterance language evidence; same contract as the single-result pair. */
+TRANSCRIBE_API float transcribe_batch_language_allowed_mass(const struct transcribe_session * session, int i);
+TRANSCRIBE_API bool  transcribe_batch_language_fell_back(const struct transcribe_session * session, int i);
 
 TRANSCRIBE_API int transcribe_batch_n_segments(const struct transcribe_session * session, int i);
 

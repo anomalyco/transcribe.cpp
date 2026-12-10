@@ -339,6 +339,22 @@ transcribe_apply_warnings(transcribe_phrase_boost_unit)
 add_test(NAME transcribe_phrase_boost_unit COMMAND transcribe_phrase_boost_unit)
 
 # -----------------------------------------------------------------------------
+# Allowed-languages helpers: code matching, restricted pick, writing systems
+# (pure host, no model)
+
+add_executable(transcribe_allowed_languages_unit
+    allowed_languages_unit.cpp)
+
+target_link_libraries(transcribe_allowed_languages_unit PRIVATE transcribe ggml)
+
+target_include_directories(transcribe_allowed_languages_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+
+transcribe_apply_warnings(transcribe_allowed_languages_unit)
+
+add_test(NAME transcribe_allowed_languages_unit COMMAND transcribe_allowed_languages_unit)
+
+# -----------------------------------------------------------------------------
 # Greedy-decode repetition guard (pure host, no model)
 
 add_executable(transcribe_repetition_guard_unit

@@ -14,6 +14,7 @@ add_library(transcribe
     transcribe.cpp
     transcribe-asr.cpp
     transcribe-diarize.cpp
+    transcribe-allowed-languages.cpp
     transcribe-langid.cpp
     transcribe-vad.cpp
     transcribe-turn.cpp

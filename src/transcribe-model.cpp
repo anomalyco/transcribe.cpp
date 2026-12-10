@@ -43,8 +43,10 @@ void transcribe_session::clear_result() {
     full_text.clear();
     raw_text.clear();
     detected_language.clear();
-    result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
-    has_result  = false;
+    language_allowed_mass = NAN;
+    language_fell_back    = false;
+    result_kind           = TRANSCRIBE_TIMESTAMPS_NONE;
+    has_result            = false;
 
     // Stream snapshot — lifecycle (stream_state) is NOT touched here;
     // the streaming dispatcher manages IDLE/ACTIVE/FINISHED/FAILED

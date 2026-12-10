@@ -340,6 +340,16 @@ static void test_init_macros(void) {
     CHECK(rp_macro.target_language == NULL);
     CHECK(rp_macro.keep_special_tags == false);
     CHECK(rp_macro.family == NULL);
+    CHECK(rp_macro.allowed_languages == NULL);
+    CHECK(rp_macro.n_allowed_languages == 0);
+    CHECK(rp_macro.fallback_language == NULL);
+    CHECK(rp_macro.min_allowed_mass == 0.0f);
+
+    /* No session: the language evidence accessors return their sentinels. */
+    CHECK(isnan(transcribe_language_allowed_mass(NULL)));
+    CHECK(transcribe_language_fell_back(NULL) == false);
+    CHECK(isnan(transcribe_batch_language_allowed_mass(NULL, 0)));
+    CHECK(transcribe_batch_language_fell_back(NULL, 0) == false);
 
     struct transcribe_stream_params sp_macro;
     transcribe_stream_params_init(&sp_macro);

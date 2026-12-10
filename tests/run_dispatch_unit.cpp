@@ -6,6 +6,7 @@
 #include "transcribe-session.h"
 #include "transcribe.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -920,6 +921,88 @@ void test_transcript_style_short_struct_reads_default() {
     CHECK(g_seen_params.transcript_style == TRANSCRIBE_TRANSCRIPT_STYLE_DEFAULT);
 }
 
+// A fake PICK family: reports the first allowed code and a fixed mass.
+transcribe_status pick_run(transcribe_session * session, const float *, int, const transcribe_run_params * params) {
+    g_seen_params       = *params;
+    session->full_text  = "picked";
+    session->has_result = true;
+    if (params->n_allowed_languages > 0 && params->language == nullptr) {
+        session->detected_language     = params->allowed_languages[0];
+        session->language_allowed_mass = 0.25f;
+        session->language_fell_back    = params->fallback_language != nullptr;
+    }
+    return TRANSCRIBE_OK;
+}
+
+void test_allowed_languages() {
+    static const transcribe::Arch arch = {
+        "fake-pick", nullptr, nullptr, nullptr, pick_run, nullptr, nullptr,
+        nullptr,     nullptr, nullptr, nullptr, nullptr,  nullptr,
+    };
+    transcribe_model model;
+    model.arch = &arch;
+
+    // Shape errors are pre-clear rejections.
+    transcribe_run_params p;
+    transcribe_run_params_init(&p);
+    p.n_allowed_languages = -1;
+    CHECK(prompt_run(model, p) == TRANSCRIBE_ERR_INVALID_ARG);
+    p.n_allowed_languages = 1;
+    CHECK(prompt_run(model, p) == TRANSCRIBE_ERR_INVALID_ARG);
+    const char * with_null[] = { "en", nullptr };
+    p.allowed_languages      = with_null;
+    p.n_allowed_languages    = 2;
+    CHECK(prompt_run(model, p) == TRANSCRIBE_ERR_INVALID_ARG);
+    transcribe_run_params_init(&p);
+    p.min_allowed_mass = NAN;
+    CHECK(prompt_run(model, p) == TRANSCRIBE_ERR_INVALID_ARG);
+
+    // Unknown codes are not an error; the family sees the list.
+    const char * codes[] = { "en", "xx-unknown" };
+    transcribe_run_params_init(&p);
+    p.allowed_languages   = codes;
+    p.n_allowed_languages = 2;
+    p.fallback_language   = "en";
+    transcribe_session session;
+    session.model = &model;
+    float a       = 0.0f;
+    CHECK(transcribe_run(&session, &a, 1, &p) == TRANSCRIBE_OK);
+    CHECK(g_seen_params.n_allowed_languages == 2);
+    CHECK(std::strcmp(transcribe_detected_language(&session), "en") == 0);
+    CHECK(transcribe_language_allowed_mass(&session) == 0.25f);
+    CHECK(transcribe_language_fell_back(&session));
+    CHECK(transcribe_batch_language_allowed_mass(&session, 0) == 0.25f);
+    CHECK(transcribe_batch_language_fell_back(&session, 0));
+
+    // Batch (serial fallback) keeps the evidence per utterance.
+    const float * pcm[2] = { &a, &a };
+    const int     ns[2]  = { 1, 1 };
+    CHECK(transcribe_run_batch(&session, pcm, ns, 2, &p) == TRANSCRIBE_OK);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(transcribe_batch_language_allowed_mass(&session, i) == 0.25f);
+        CHECK(transcribe_batch_language_fell_back(&session, i));
+    }
+    CHECK(std::isnan(transcribe_batch_language_allowed_mass(&session, 2)));
+
+    // No list: the sentinels.
+    transcribe_run_params_init(&p);
+    CHECK(transcribe_run(&session, &a, 1, &p) == TRANSCRIBE_OK);
+    CHECK(std::isnan(transcribe_language_allowed_mass(&session)));
+    CHECK(!transcribe_language_fell_back(&session));
+
+    // An older caller's struct ends before the new fields: no restriction.
+    transcribe_run_params old;
+    std::memset(&old, 0xA5, sizeof(old));
+    transcribe_run_params base;
+    transcribe_run_params_init(&base);
+    const size_t old_size = offsetof(transcribe_run_params, transcript_style) + sizeof(base.transcript_style);
+    std::memcpy(&old, &base, old_size);
+    old.struct_size = old_size;
+    CHECK(prompt_run(model, old) == TRANSCRIBE_OK);
+    CHECK(g_seen_params.allowed_languages == nullptr && g_seen_params.n_allowed_languages == 0);
+    CHECK(g_seen_params.fallback_language == nullptr && g_seen_params.min_allowed_mass == 0.0f);
+}
+
 }  // namespace
 
 int main() {
@@ -939,5 +1022,6 @@ int main() {
     test_prompting_batch_rejects_prefix();
     test_transcript_style_advisory();
     test_transcript_style_short_struct_reads_default();
+    test_allowed_languages();
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

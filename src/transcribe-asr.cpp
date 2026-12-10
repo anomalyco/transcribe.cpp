@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -138,6 +139,22 @@ transcribe_status validate_run_params_common(const transcribe_session * session,
     // model advertises no languages.
     if (params->language != nullptr && !session->model->accepts_language(params->language)) {
         return TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE;
+    }
+    // Allowed-languages list shape. Unknown codes are not an error: callers
+    // pass the user's list to every model (transcribe_run_params docs).
+    if (params->n_allowed_languages < 0 || (params->n_allowed_languages > 0 && params->allowed_languages == nullptr)) {
+        transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                            "transcribe_run: allowed_languages is NULL or n_allowed_languages is negative");
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    for (int32_t i = 0; i < params->n_allowed_languages; ++i) {
+        if (params->allowed_languages[i] == nullptr) {
+            transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "transcribe_run: allowed_languages has a NULL entry");
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+    }
+    if (!std::isfinite(params->min_allowed_mass)) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
     }
     // Translation-target gate: for a TRANSLATE request naming a target
     // language, reject up front when the model advertises a target set
@@ -1165,6 +1182,22 @@ static transcribe_status transcribe_stream_begin_impl(struct transcribe_session 
     run_params_owned.n_vocabulary = static_cast<int32_t>(session->stream_vocabulary_ptrs.size());
     run_params_owned.prompt       = run_params->prompt != nullptr ? session->stream_prompt_owned.c_str() : nullptr;
     run_params_owned.prefix       = nullptr;
+    // Allowed languages, same ownership rule.
+    session->stream_allowed_languages_owned.clear();
+    session->stream_allowed_languages_ptrs.clear();
+    for (int32_t i = 0; i < run_params->n_allowed_languages; ++i) {
+        session->stream_allowed_languages_owned.emplace_back(run_params->allowed_languages[i]);
+    }
+    for (const std::string & code : session->stream_allowed_languages_owned) {
+        session->stream_allowed_languages_ptrs.push_back(code.c_str());
+    }
+    session->stream_fallback_language_owned =
+        run_params->fallback_language != nullptr ? run_params->fallback_language : "";
+    run_params_owned.allowed_languages =
+        session->stream_allowed_languages_ptrs.empty() ? nullptr : session->stream_allowed_languages_ptrs.data();
+    run_params_owned.n_allowed_languages = static_cast<int32_t>(session->stream_allowed_languages_ptrs.size());
+    run_params_owned.fallback_language =
+        run_params->fallback_language != nullptr ? session->stream_fallback_language_owned.c_str() : nullptr;
 
     const transcribe_status st = call_stream_hook(
         session, [&] { return session->model->arch->stream_begin(session, &run_params_owned, stream_params); });
@@ -1601,15 +1634,17 @@ void pad_batch_results_aborted(transcribe_session * s, int n) {
 // accumulators — keep the result fields in sync with that method when adding
 // one (raw_text was once missed here).
 void restore_scratch_from_result(transcribe_session * s, const transcribe_session::ResultSet & rs) {
-    s->tokens            = rs.tokens;
-    s->words             = rs.words;
-    s->segments          = rs.segments;
-    s->speaker_segments  = rs.speaker_segments;
-    s->full_text         = rs.full_text;
-    s->raw_text          = rs.raw_text;
-    s->detected_language = rs.detected_language;
-    s->result_kind       = rs.result_kind;
-    s->has_result        = rs.has_result;
+    s->tokens                = rs.tokens;
+    s->words                 = rs.words;
+    s->segments              = rs.segments;
+    s->speaker_segments      = rs.speaker_segments;
+    s->full_text             = rs.full_text;
+    s->raw_text              = rs.raw_text;
+    s->detected_language     = rs.detected_language;
+    s->language_allowed_mass = rs.language_allowed_mass;
+    s->language_fell_back    = rs.language_fell_back;
+    s->result_kind           = rs.result_kind;
+    s->has_result            = rs.has_result;
 }
 
 }  // namespace
@@ -1961,6 +1996,17 @@ extern "C" const char * transcribe_detected_language(const struct transcribe_ses
     return session->detected_language.c_str();
 }
 
+extern "C" float transcribe_language_allowed_mass(const struct transcribe_session * session) {
+    if (session == nullptr || !session->has_result) {
+        return NAN;
+    }
+    return session->language_allowed_mass;
+}
+
+extern "C" bool transcribe_language_fell_back(const struct transcribe_session * session) {
+    return session != nullptr && session->has_result && session->language_fell_back;
+}
+
 extern "C" transcribe_timestamp_kind transcribe_returned_timestamp_kind(const struct transcribe_session * session) {
     if (session == nullptr || !session->has_result) {
         return TRANSCRIBE_TIMESTAMPS_NONE;
@@ -2127,6 +2173,8 @@ struct BatchResultView {
     const std::string *                                          full_text         = nullptr;
     const std::string *                                          raw_text          = nullptr;
     const std::string *                                          detected_language = nullptr;
+    float                                                        allowed_mass      = NAN;
+    bool                                                         fell_back         = false;
     transcribe_timestamp_kind                                    result_kind       = TRANSCRIBE_TIMESTAMPS_NONE;
     bool                                                         valid             = false;
 };
@@ -2161,6 +2209,8 @@ BatchResultView batch_result_view(const transcribe_session * s, int i) {
         v.full_text         = &rs.full_text;
         v.raw_text          = &rs.raw_text;
         v.detected_language = &rs.detected_language;
+        v.allowed_mass      = rs.language_allowed_mass;
+        v.fell_back         = rs.language_fell_back;
         v.result_kind       = rs.result_kind;
         v.valid             = true;
         return v;
@@ -2173,6 +2223,8 @@ BatchResultView batch_result_view(const transcribe_session * s, int i) {
         v.full_text         = &s->full_text;
         v.raw_text          = &s->raw_text;
         v.detected_language = &s->detected_language;
+        v.allowed_mass      = s->language_allowed_mass;
+        v.fell_back         = s->language_fell_back;
         v.result_kind       = s->result_kind;
         v.valid             = true;
     }
@@ -2214,6 +2266,16 @@ extern "C" const char * transcribe_batch_raw_text(const struct transcribe_sessio
 extern "C" const char * transcribe_batch_detected_language(const struct transcribe_session * session, int i) {
     const BatchResultView v = batch_result_view(session, i);
     return v.valid ? v.detected_language->c_str() : "";
+}
+
+extern "C" float transcribe_batch_language_allowed_mass(const struct transcribe_session * session, int i) {
+    const BatchResultView v = batch_result_view(session, i);
+    return v.valid ? v.allowed_mass : NAN;
+}
+
+extern "C" bool transcribe_batch_language_fell_back(const struct transcribe_session * session, int i) {
+    const BatchResultView v = batch_result_view(session, i);
+    return v.valid && v.fell_back;
 }
 
 extern "C" transcribe_timestamp_kind transcribe_batch_returned_timestamp_kind(const struct transcribe_session * session,

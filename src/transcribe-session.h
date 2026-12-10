@@ -13,6 +13,7 @@
 #include "transcribe-session-core.h"
 #include "transcribe.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -139,17 +140,19 @@ struct transcribe_session : transcribe::SessionCore {
         std::string                      full_text;
         std::string                      raw_text;
         std::string                      detected_language;
-        transcribe_timestamp_kind        result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
-        bool                             has_result  = false;
-        transcribe_status                status      = TRANSCRIBE_OK;
+        float                            language_allowed_mass = NAN;
+        bool                             language_fell_back    = false;
+        transcribe_timestamp_kind        result_kind           = TRANSCRIBE_TIMESTAMPS_NONE;
+        bool                             has_result            = false;
+        transcribe_status                status                = TRANSCRIBE_OK;
         // Per-utterance timings (us). For a batched run the encoder is one
         // shared dispatch, so a family amortizes its total encode time across
         // the batch (sum over utterances == the real batch encode time);
         // decode is genuinely per-utterance. Lets transcribe_batch_get_timings
         // expose where time goes (encoder vs host decode) per utterance.
-        int64_t                          t_mel_us    = 0;
-        int64_t                          t_encode_us = 0;
-        int64_t                          t_decode_us = 0;
+        int64_t                          t_mel_us              = 0;
+        int64_t                          t_encode_us           = 0;
+        int64_t                          t_decode_us           = 0;
     };
 
     std::vector<ResultSet> batch_results;
@@ -161,19 +164,21 @@ struct transcribe_session : transcribe::SessionCore {
     // terminal status.
     ResultSet capture_result(transcribe_status st = TRANSCRIBE_OK) const {
         ResultSet rs;
-        rs.tokens            = tokens;
-        rs.words             = words;
-        rs.segments          = segments;
-        rs.speaker_segments  = speaker_segments;
-        rs.full_text         = full_text;
-        rs.raw_text          = raw_text;
-        rs.detected_language = detected_language;
-        rs.result_kind       = result_kind;
-        rs.has_result        = has_result;
-        rs.status            = st;
-        rs.t_mel_us          = t_mel_us;
-        rs.t_encode_us       = t_encode_us;
-        rs.t_decode_us       = t_decode_us;
+        rs.tokens                = tokens;
+        rs.words                 = words;
+        rs.segments              = segments;
+        rs.speaker_segments      = speaker_segments;
+        rs.full_text             = full_text;
+        rs.raw_text              = raw_text;
+        rs.detected_language     = detected_language;
+        rs.language_allowed_mass = language_allowed_mass;
+        rs.language_fell_back    = language_fell_back;
+        rs.result_kind           = result_kind;
+        rs.has_result            = has_result;
+        rs.status                = st;
+        rs.t_mel_us              = t_mel_us;
+        rs.t_encode_us           = t_encode_us;
+        rs.t_decode_us           = t_decode_us;
         return rs;
     }
 
@@ -184,8 +189,13 @@ struct transcribe_session : transcribe::SessionCore {
     // supplied a hint, family doesn't support LID) or detection produced
     // a non-language sentinel (e.g. SenseVoice's <|nospeech|>).
     std::string               detected_language;
-    transcribe_timestamp_kind result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
-    bool                      has_result  = false;
+    // Evidence behind a restricted language pick (allowed_languages on a
+    // PICK family): the allowed languages' probability share (NaN when no
+    // restricted pick ran) and whether fallback_language was used.
+    float                     language_allowed_mass = NAN;
+    bool                      language_fell_back    = false;
+    transcribe_timestamp_kind result_kind           = TRANSCRIBE_TIMESTAMPS_NONE;
+    bool                      has_result            = false;
 
     // Set by a run() driver when decode stops at the model's context /
     // position cap before end-of-stream (output truncated; partial result
@@ -244,6 +254,9 @@ struct transcribe_session : transcribe::SessionCore {
     std::vector<std::string>  stream_vocabulary_owned;
     std::vector<const char *> stream_vocabulary_ptrs;
     std::string               stream_prompt_owned;
+    std::vector<std::string>  stream_allowed_languages_owned;
+    std::vector<const char *> stream_allowed_languages_ptrs;
+    std::string               stream_fallback_language_owned;
 
     // UI-facing streaming text state. `full_text` above remains the raw
     // model hypothesis. `stream_committed_text` is the append-only public

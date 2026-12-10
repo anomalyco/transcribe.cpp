@@ -93,6 +93,16 @@ void print_usage(const char * argv0) {
                  "  --no-diarize          disable speaker attribution (the library default)\n"
                  "  --style S             (cohere_v2) transcript style: verbatim keeps fillers and\n"
                  "                        repetitions (default), clean removes them\n"
+                 "  --allowed-languages CODES\n"
+                 "                        (ASR, no --language) comma-separated languages the\n"
+                 "                        speaker uses; autodetection picks only among them\n"
+                 "                        (whisper, cohere_v2, qwen3_asr) or masks other\n"
+                 "                        writing systems (parakeet, granite_speech5_ctc)\n"
+                 "  --fallback-language ISO\n"
+                 "                        (with --allowed-languages) language to use when the\n"
+                 "                        model's evidence for the list is weak\n"
+                 "  --min-allowed-mass P  (with --allowed-languages) evidence threshold in\n"
+                 "                        (0, 1]; default: the model's\n"
                  "  --allow CODES         (language ID) comma-separated labels to choose from\n"
                  "  --top N               (language ID) print only the best N ranked\n"
                  "                        candidates (0 = all; default)\n"
@@ -474,6 +484,33 @@ bool parse_args(int argc, char ** argv, cli_args & out) {
                 std::fprintf(stderr, "error: --style must be verbatim or clean\n");
                 return false;
             }
+        } else if (a == "--allowed-languages") {
+            const char * v = take_value(a.c_str());
+            if (!v) {
+                return false;
+            }
+            const std::string list = v;
+            size_t            pos  = 0;
+            while (pos <= list.size()) {
+                const size_t comma = list.find(',', pos);
+                const size_t end   = comma == std::string::npos ? list.size() : comma;
+                if (end > pos) {
+                    out.allowed_languages.push_back(list.substr(pos, end - pos));
+                }
+                pos = end + 1;
+            }
+        } else if (a == "--fallback-language") {
+            const char * v = take_value(a.c_str());
+            if (!v) {
+                return false;
+            }
+            out.fallback_language = v;
+        } else if (a == "--min-allowed-mass") {
+            const char * v = take_value(a.c_str());
+            if (!v) {
+                return false;
+            }
+            out.min_allowed_mass = std::strtof(v, nullptr);
         } else if (a == "--allow") {
             const char * v = take_value(a.c_str());
             if (!v) {

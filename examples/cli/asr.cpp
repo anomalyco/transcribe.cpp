@@ -217,6 +217,35 @@ void apply_prompting(const cli_args & args, transcribe_run_params & rp, std::vec
     rp.prefix       = args.prefix.empty() ? nullptr : args.prefix.c_str();
 }
 
+void apply_allowed_languages(const cli_args & args, transcribe_run_params & rp, std::vector<const char *> & ptrs) {
+    ptrs.clear();
+    for (const std::string & code : args.allowed_languages) {
+        ptrs.push_back(code.c_str());
+    }
+    rp.allowed_languages   = ptrs.empty() ? nullptr : ptrs.data();
+    rp.n_allowed_languages = static_cast<int32_t>(ptrs.size());
+    rp.fallback_language   = args.fallback_language.empty() ? nullptr : args.fallback_language.c_str();
+    rp.min_allowed_mass    = args.min_allowed_mass;
+}
+
+// ,"language":..,"allowed_mass":..,"fell_back":.. for a JSONL record (only
+// the fields that carry information).
+std::string language_json(const char * language, float allowed_mass, bool fell_back) {
+    std::string out;
+    if (language != nullptr && *language) {
+        out += ",\"language\":\"";
+        out += json_escape(language);
+        out += "\"";
+    }
+    if (!std::isnan(allowed_mass)) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), ",\"allowed_mass\":%.6g,\"fell_back\":%s", static_cast<double>(allowed_mass),
+                      fell_back ? "true" : "false");
+        out += buf;
+    }
+    return out;
+}
+
 }  // namespace
 
 namespace transcribe_cli {
@@ -314,6 +343,8 @@ int run_asr_batch(const cli_args & args, std::ofstream * output) {
     }
     std::vector<const char *> vocabulary_ptrs;
     apply_prompting(args, rp, vocabulary_ptrs);
+    std::vector<const char *> allowed_ptrs;
+    apply_allowed_languages(args, rp, allowed_ptrs);
     if (!args.language.empty()) {
         rp.language = args.language.c_str();
     }
@@ -480,6 +511,9 @@ int run_asr_batch(const cli_args & args, std::ofstream * output) {
                     std::string       segments = batch_segments_json(ctx, static_cast<int>(k));
                     segments += batch_speakers_json(ctx, static_cast<int>(k));
                     segments += raw_text_json(transcribe_batch_raw_text(ctx, static_cast<int>(k)), text);
+                    segments += language_json(transcribe_batch_detected_language(ctx, static_cast<int>(k)),
+                                              transcribe_batch_language_allowed_mass(ctx, static_cast<int>(k)),
+                                              transcribe_batch_language_fell_back(ctx, static_cast<int>(k)));
                     std::string err_field;
                     if (ust != TRANSCRIBE_OK) {
                         err_field = ",\"error\":\"";
@@ -630,6 +664,8 @@ int run_asr_batch(const cli_args & args, std::ofstream * output) {
                 std::string       segments = segments_json(ctx);
                 segments += speakers_json(ctx);
                 segments += raw_text_json(transcribe_raw_text(ctx), text);
+                segments += language_json(transcribe_detected_language(ctx), transcribe_language_allowed_mass(ctx),
+                                          transcribe_language_fell_back(ctx));
                 std::string err_field;
                 if (run_st != TRANSCRIBE_OK) {
                     err_field = ",\"error\":\"";
@@ -732,6 +768,8 @@ int run_asr_file(const cli_args &           args,
     }
     std::vector<const char *> vocabulary_ptrs;
     apply_prompting(args, rp, vocabulary_ptrs);
+    std::vector<const char *> allowed_ptrs;
+    apply_allowed_languages(args, rp, allowed_ptrs);
     if (!args.language.empty()) {
         rp.language = args.language.c_str();
     }
@@ -909,6 +947,10 @@ int run_asr_file(const cli_args &           args,
         const char * dl = transcribe_detected_language(ctx);
         if (dl && *dl) {
             std::printf("detected-language: %s\n", dl);
+        }
+        if (const float mass = transcribe_language_allowed_mass(ctx); !std::isnan(mass)) {
+            std::printf("allowed-mass: %.6f%s\n", static_cast<double>(mass),
+                        transcribe_language_fell_back(ctx) ? " (fell back)" : "");
         }
 
         const transcribe_timestamp_kind ret_kind = transcribe_returned_timestamp_kind(ctx);

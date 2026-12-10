@@ -20,7 +20,12 @@ struct cli_args {
     std::string                wav_path;
     std::string                model_path;
     std::string                language;
-    std::string                target_language;       // --target-language: target lang for translation
+    std::string                target_language;  // --target-language: target lang for translation
+    // --allowed-languages / --fallback-language / --min-allowed-mass:
+    // restrict autodetection (transcribe_run_params::allowed_languages).
+    std::vector<std::string>   allowed_languages;
+    std::string                fallback_language;
+    float                      min_allowed_mass = 0.0f;
     std::string                batch_file;            // --batch: one wav path per line
     int                        batch_size   = 0;      // --batch-size: >1 groups utterances into
                                                       // transcribe_run_batch calls (offline only).

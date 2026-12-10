@@ -11,7 +11,7 @@
 // Stable digest of the ABI surface (structs, enums, macros, layout,
 // prototypes), computed by the Python oracle and pinned here so a header
 // ABI change turns this binding's drift check red for conscious review.
-export const PUBLIC_HEADER_HASH = "0948e3f2a6ebc58b";
+export const PUBLIC_HEADER_HASH = "793c924b10ad1c29";
 
 // === enum constants ===
 export const TRANSCRIBE_OK = 0;
@@ -84,6 +84,9 @@ export const TRANSCRIBE_TIMESTAMPS_AUTO = 1;
 export const TRANSCRIBE_TIMESTAMPS_SEGMENT = 2;
 export const TRANSCRIBE_TIMESTAMPS_WORD = 3;
 export const TRANSCRIBE_TIMESTAMPS_TOKEN = 4;
+export const TRANSCRIBE_ALLOWED_LANGUAGES_NONE = 0;
+export const TRANSCRIBE_ALLOWED_LANGUAGES_PICK = 1;
+export const TRANSCRIBE_ALLOWED_LANGUAGES_SCRIPT = 2;
 export const TRANSCRIBE_KV_TYPE_AUTO = 0;
 export const TRANSCRIBE_KV_TYPE_F32 = 1;
 export const TRANSCRIBE_KV_TYPE_F16 = 2;
@@ -173,8 +176,8 @@ export const STRUCT_LAYOUT: Record<string, StructLayout> = {
   'transcribe_device_info': { size: 72, align: 8, offsets: {'struct_size': 0, 'name': 8, 'description': 16, 'kind': 24, 'device_id': 32, 'memory_total': 40, 'memory_free': 48, 'device_type': 56, 'device_uuid': 64} },
   'transcribe_model_load_params': { size: 32, align: 8, offsets: {'struct_size': 0, 'backend': 8, 'device': 16, 'no_mmap': 24, 'metadata_only': 25} },
   'transcribe_session_params': { size: 24, align: 8, offsets: {'struct_size': 0, 'n_threads': 8, 'kv_type': 12, 'n_ctx': 16} },
-  'transcribe_run_params': { size: 112, align: 8, offsets: {'struct_size': 0, 'task': 8, 'timestamps': 12, 'pnc': 16, 'itn': 20, 'diarize': 24, 'language': 32, 'target_language': 40, 'keep_special_tags': 48, 'family': 56, 'spec_k_drafts': 64, 'vocabulary': 72, 'n_vocabulary': 80, 'prompt': 88, 'prefix': 96, 'transcript_style': 104} },
-  'transcribe_capabilities': { size: 56, align: 8, offsets: {'struct_size': 0, 'native_sample_rate': 8, 'n_languages': 12, 'languages': 16, 'max_timestamp_kind': 24, 'supports_language_detect': 28, 'supports_translate': 29, 'supports_streaming': 30, 'supports_spec_decode': 31, 'max_audio_ms': 32, 'n_translate_target_languages': 40, 'translate_target_languages': 48} },
+  'transcribe_run_params': { size: 144, align: 8, offsets: {'struct_size': 0, 'task': 8, 'timestamps': 12, 'pnc': 16, 'itn': 20, 'diarize': 24, 'language': 32, 'target_language': 40, 'keep_special_tags': 48, 'family': 56, 'spec_k_drafts': 64, 'vocabulary': 72, 'n_vocabulary': 80, 'prompt': 88, 'prefix': 96, 'transcript_style': 104, 'allowed_languages': 112, 'n_allowed_languages': 120, 'fallback_language': 128, 'min_allowed_mass': 136} },
+  'transcribe_capabilities': { size: 64, align: 8, offsets: {'struct_size': 0, 'native_sample_rate': 8, 'n_languages': 12, 'languages': 16, 'max_timestamp_kind': 24, 'supports_language_detect': 28, 'supports_translate': 29, 'supports_streaming': 30, 'supports_spec_decode': 31, 'max_audio_ms': 32, 'n_translate_target_languages': 40, 'translate_target_languages': 48, 'allowed_languages_mode': 56} },
   'transcribe_session_limits': { size: 32, align: 8, offsets: {'struct_size': 0, 'effective_n_ctx': 8, 'effective_max_audio_ms': 16, 'max_kv_bytes': 24} },
   'transcribe_stream_params': { size: 24, align: 8, offsets: {'struct_size': 0, 'family': 8, 'commit_policy': 16, 'stable_prefix_agreement_n': 20} },
   'transcribe_stream_update': { size: 48, align: 8, offsets: {'struct_size': 0, 'result_changed': 8, 'is_final': 9, 'revision': 12, 'input_received_ms': 16, 'audio_committed_ms': 24, 'buffered_ms': 32, 'committed_changed': 40, 'tentative_changed': 41} },
@@ -258,8 +261,8 @@ export function defineTypes(koffi: any): Record<string, any> {
   T['transcribe_device_info'] = koffi.struct({ struct_size: 'uint64_t', name: 'char *', description: 'char *', kind: 'char *', device_id: 'char *', memory_total: 'uint64_t', memory_free: 'uint64_t', device_type: 'int', device_uuid: 'char *' });
   T['transcribe_model_load_params'] = koffi.struct({ struct_size: 'uint64_t', backend: 'int', device: 'void *', no_mmap: 'bool', metadata_only: 'bool' });
   T['transcribe_session_params'] = koffi.struct({ struct_size: 'uint64_t', n_threads: 'int', kv_type: 'int', n_ctx: 'int32_t' });
-  T['transcribe_run_params'] = koffi.struct({ struct_size: 'uint64_t', task: 'int', timestamps: 'int', pnc: 'int', itn: 'int', diarize: 'int', language: 'char *', target_language: 'char *', keep_special_tags: 'bool', family: 'void *', spec_k_drafts: 'int32_t', vocabulary: 'void *', n_vocabulary: 'int32_t', prompt: 'char *', prefix: 'char *', transcript_style: 'int' });
-  T['transcribe_capabilities'] = koffi.struct({ struct_size: 'uint64_t', native_sample_rate: 'int32_t', n_languages: 'int', languages: 'void *', max_timestamp_kind: 'int', supports_language_detect: 'bool', supports_translate: 'bool', supports_streaming: 'bool', supports_spec_decode: 'bool', max_audio_ms: 'int64_t', n_translate_target_languages: 'int', translate_target_languages: 'void *' });
+  T['transcribe_run_params'] = koffi.struct({ struct_size: 'uint64_t', task: 'int', timestamps: 'int', pnc: 'int', itn: 'int', diarize: 'int', language: 'char *', target_language: 'char *', keep_special_tags: 'bool', family: 'void *', spec_k_drafts: 'int32_t', vocabulary: 'void *', n_vocabulary: 'int32_t', prompt: 'char *', prefix: 'char *', transcript_style: 'int', allowed_languages: 'void *', n_allowed_languages: 'int32_t', fallback_language: 'char *', min_allowed_mass: 'float' });
+  T['transcribe_capabilities'] = koffi.struct({ struct_size: 'uint64_t', native_sample_rate: 'int32_t', n_languages: 'int', languages: 'void *', max_timestamp_kind: 'int', supports_language_detect: 'bool', supports_translate: 'bool', supports_streaming: 'bool', supports_spec_decode: 'bool', max_audio_ms: 'int64_t', n_translate_target_languages: 'int', translate_target_languages: 'void *', allowed_languages_mode: 'int' });
   T['transcribe_session_limits'] = koffi.struct({ struct_size: 'uint64_t', effective_n_ctx: 'int32_t', effective_max_audio_ms: 'int64_t', max_kv_bytes: 'int64_t' });
   T['transcribe_stream_params'] = koffi.struct({ struct_size: 'uint64_t', family: 'void *', commit_policy: 'int', stable_prefix_agreement_n: 'uint32_t' });
   T['transcribe_stream_update'] = koffi.struct({ struct_size: 'uint64_t', result_changed: 'bool', is_final: 'bool', revision: 'int32_t', input_received_ms: 'int64_t', audio_committed_ms: 'int64_t', buffered_ms: 'int64_t', committed_changed: 'bool', tentative_changed: 'bool' });
@@ -313,6 +316,8 @@ export const FUNCTION_SIGNATURES: Record<string, FnSig> = {
   'transcribe_batch_get_timings': { ret: 'transcribe_status', args: ['const struct transcribe_session *', 'int', 'struct transcribe_timings *'] },
   'transcribe_batch_get_token': { ret: 'transcribe_status', args: ['const struct transcribe_session *', 'int', 'int', 'struct transcribe_token *'] },
   'transcribe_batch_get_word': { ret: 'transcribe_status', args: ['const struct transcribe_session *', 'int', 'int', 'struct transcribe_word *'] },
+  'transcribe_batch_language_allowed_mass': { ret: 'float', args: ['const struct transcribe_session *', 'int'] },
+  'transcribe_batch_language_fell_back': { ret: '_Bool', args: ['const struct transcribe_session *', 'int'] },
   'transcribe_batch_n_results': { ret: 'int', args: ['const struct transcribe_session *'] },
   'transcribe_batch_n_segments': { ret: 'int', args: ['const struct transcribe_session *', 'int'] },
   'transcribe_batch_n_speaker_segments': { ret: 'int', args: ['const struct transcribe_session *', 'int'] },
@@ -374,6 +379,8 @@ export const FUNCTION_SIGNATURES: Record<string, FnSig> = {
   'transcribe_langid_session_init': { ret: 'transcribe_status', args: ['struct transcribe_model *', 'const struct transcribe_langid_session_params *', 'struct transcribe_langid_session **'] },
   'transcribe_langid_session_params_init': { ret: 'void', args: ['struct transcribe_langid_session_params *'] },
   'transcribe_langid_set_abort_callback': { ret: 'void', args: ['struct transcribe_langid_session *', 'transcribe_abort_callback', 'void *'] },
+  'transcribe_language_allowed_mass': { ret: 'float', args: ['const struct transcribe_session *'] },
+  'transcribe_language_fell_back': { ret: '_Bool', args: ['const struct transcribe_session *'] },
   'transcribe_log_set': { ret: 'void', args: ['transcribe_log_callback', 'void *'] },
   'transcribe_model_accepts_ext_kind': { ret: '_Bool', args: ['const struct transcribe_model *', 'transcribe_ext_slot', 'uint32_t'] },
   'transcribe_model_arch_string': { ret: 'const char *', args: ['const struct transcribe_model *'] },
