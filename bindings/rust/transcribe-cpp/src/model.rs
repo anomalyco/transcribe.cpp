@@ -22,9 +22,9 @@ use std::sync::{Arc, Mutex};
 
 use transcribe_cpp_sys as sys;
 use transcribe_cpp_types::{
-    Backend, Capabilities, DiarizeInfo, DiarizeSessionOptions, ExtSlot, Feature, LangIdInfo,
-    LangIdSessionOptions, Roles, SessionOptions, TimestampKind, TurnInfo, TurnSessionOptions,
-    VadInfo, VadSessionOptions,
+    AllowedLanguages, Backend, Capabilities, DiarizeInfo, DiarizeSessionOptions, ExtSlot, Feature,
+    LangIdInfo, LangIdSessionOptions, Roles, SessionOptions, TimestampKind, TurnInfo,
+    TurnSessionOptions, VadInfo, VadSessionOptions,
 };
 
 use crate::backend::Device;
@@ -359,6 +359,7 @@ impl Model {
             supports_streaming: caps.supports_streaming,
             supports_spec_decode: caps.supports_spec_decode,
             max_audio_ms: caps.max_audio_ms,
+            allowed_languages: AllowedLanguages::from_raw(caps.allowed_languages_mode),
         })
     }
 

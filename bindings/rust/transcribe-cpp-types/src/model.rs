@@ -1,7 +1,7 @@
 //! Model- and session-level plain data: [`Capabilities`], [`SessionOptions`]
 //! and [`SessionLimits`].
 
-use crate::types::{KvType, TimestampKind};
+use crate::types::{AllowedLanguages, KvType, TimestampKind};
 
 /// Immutable, model-level capabilities read from GGUF metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +20,8 @@ pub struct Capabilities {
     pub supports_spec_decode: bool,
     /// Longest accepted audio in ms (0 = no practical limit).
     pub max_audio_ms: i64,
+    /// How the model applies `RunOptions::allowed_languages`.
+    pub allowed_languages: AllowedLanguages,
 }
 
 /// Options for creating a session.

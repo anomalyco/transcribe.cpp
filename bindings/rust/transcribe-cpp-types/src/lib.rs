@@ -37,8 +37,9 @@ pub use diarize::{DiarizeInfo, DiarizeOptions, DiarizeSessionOptions, DiarizeUpd
 pub use error::{ErrorKind, ErrorReport};
 pub use family::{
     DiarizeExtension, MoonshineStreamingOptions, Nemotron3DiarDiarizeOptions, Nemotron3DiarPreset,
-    ParakeetBufferedStreamOptions, ParakeetStreamOptions, ParakeetVocabularyOptions, RunExtension, SortformerDiarizeOptions,
-    SortformerPreset, StreamExtension, VoxtralRealtimeStreamOptions, WhisperRunOptions,
+    ParakeetBufferedStreamOptions, ParakeetStreamOptions, ParakeetVocabularyOptions, RunExtension,
+    SortformerDiarizeOptions, SortformerPreset, StreamExtension, VoxtralRealtimeStreamOptions,
+    WhisperRunOptions,
 };
 pub use langid::{LangIdCandidate, LangIdInfo, LangIdOptions, LangIdResult, LangIdSessionOptions};
 pub use model::{Capabilities, SessionLimits, SessionOptions};
@@ -47,7 +48,7 @@ pub use session::RunOptions;
 pub use streaming::{StreamOptions, StreamText, StreamUpdate};
 pub use turn::{TurnInfo, TurnOptions, TurnResult, TurnSessionOptions};
 pub use types::{
-    Backend, CommitPolicy, Diarize, ExtSlot, Feature, Itn, KvType, Pnc, Role, Roles, StreamState,
-    Task, TimestampKind, TranscriptStyle,
+    AllowedLanguages, Backend, CommitPolicy, Diarize, ExtSlot, Feature, Itn, KvType, Pnc, Role,
+    Roles, StreamState, Task, TimestampKind, TranscriptStyle,
 };
 pub use vad::{VadInfo, VadOptions, VadResult, VadSegment, VadSessionOptions};

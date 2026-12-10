@@ -25,6 +25,14 @@ pub struct Transcript {
     /// The model-detected language (ISO code), if it predicted one. `None`
     /// when a language hint was given, the model lacks LID, or none applies.
     pub language: Option<String>,
+    /// With `RunOptions::allowed_languages` on an [`AllowedLanguages::Pick`](crate::AllowedLanguages::Pick)
+    /// model: the share of the model's language probability that fell on the
+    /// allowed languages, in [0, 1]. Low means the speech is probably in a
+    /// language outside the list. `None` when no restricted pick ran.
+    pub language_allowed_mass: Option<f32>,
+    /// The restricted pick used `RunOptions::fallback_language` (weak
+    /// evidence or audio too short to judge).
+    pub language_fell_back: bool,
     /// The finest timestamp granularity actually populated below.
     pub timestamp_kind: TimestampKind,
     /// Transcript segments. Speaker-attributed models may return untimed rows

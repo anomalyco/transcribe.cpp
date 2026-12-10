@@ -41,6 +41,21 @@ pub struct RunOptions {
     /// an error elsewhere, and in batch and streaming runs). `text` holds only
     /// the continuation; `raw_text` leads with the prefix.
     pub prefix: Option<String>,
+    /// The languages the speaker uses, e.g. `["en", "es"]`. Only applies
+    /// without a `language` hint; `None` (or empty) = no restriction. How a
+    /// model applies it is `Capabilities::allowed_languages`. Codes match the
+    /// model's by primary subtag (`"en-US"` selects `"en"`, `"es"` selects
+    /// `"es-ES"`); codes a model does not know are ignored, so the same list
+    /// can go to every model.
+    pub allowed_languages: Option<Vec<String>>,
+    /// [`AllowedLanguages::Pick`] only: the language to use when the model's
+    /// evidence for the listed languages is below `min_allowed_mass` or the
+    /// audio is under 250 ms. Ignored unless it is one of the listed languages
+    /// the model knows. `None` keeps the best listed language.
+    pub fallback_language: Option<String>,
+    /// [`AllowedLanguages::Pick`] only: the allowed-mass threshold in (0, 1]
+    /// below which `fallback_language` is used. `None` = the model's default.
+    pub min_allowed_mass: Option<f32>,
 }
 
 impl Default for RunOptions {
@@ -60,6 +75,9 @@ impl Default for RunOptions {
             vocabulary: Vec::new(),
             prompt: None,
             prefix: None,
+            allowed_languages: None,
+            fallback_language: None,
+            min_allowed_mass: None,
         }
     }
 }

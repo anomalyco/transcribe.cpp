@@ -76,16 +76,17 @@ mod version;
 // `doc(inline)` keeps them documented on this crate's pages, as before.
 #[doc(inline)]
 pub use transcribe_cpp_types::{
-    Backend, BackendMask, Capabilities, CommitPolicy, DeviceType, Diarize, DiarizeExtension,
-    DiarizeInfo, DiarizeOptions, DiarizeSessionOptions, DiarizeUpdate, ErrorKind, ErrorReport,
-    ExtSlot, Feature, Itn, KvType, LangIdCandidate, LangIdInfo, LangIdOptions, LangIdResult,
-    LangIdSessionOptions, MoonshineStreamingOptions, Nemotron3DiarDiarizeOptions,
-    Nemotron3DiarPreset, ParakeetBufferedStreamOptions, ParakeetStreamOptions, ParakeetVocabularyOptions, Pnc, Role, Roles,
-    RunExtension, RunOptions, Segment, SessionLimits, SessionOptions, SortformerDiarizeOptions,
-    SortformerPreset, SpeakerSegment, StreamExtension, StreamOptions, StreamState, StreamText,
-    StreamUpdate, Task, TimestampKind, Timings, Token, Transcript, TranscriptStyle, TurnInfo,
-    TurnOptions, TurnResult, TurnSessionOptions, VadInfo, VadOptions, VadResult, VadSegment,
-    VadSessionOptions, VoxtralRealtimeStreamOptions, WhisperRunOptions, Word,
+    AllowedLanguages, Backend, BackendMask, Capabilities, CommitPolicy, DeviceType, Diarize,
+    DiarizeExtension, DiarizeInfo, DiarizeOptions, DiarizeSessionOptions, DiarizeUpdate, ErrorKind,
+    ErrorReport, ExtSlot, Feature, Itn, KvType, LangIdCandidate, LangIdInfo, LangIdOptions,
+    LangIdResult, LangIdSessionOptions, MoonshineStreamingOptions, Nemotron3DiarDiarizeOptions,
+    Nemotron3DiarPreset, ParakeetBufferedStreamOptions, ParakeetStreamOptions,
+    ParakeetVocabularyOptions, Pnc, Role, Roles, RunExtension, RunOptions, Segment, SessionLimits,
+    SessionOptions, SortformerDiarizeOptions, SortformerPreset, SpeakerSegment, StreamExtension,
+    StreamOptions, StreamState, StreamText, StreamUpdate, Task, TimestampKind, Timings, Token,
+    Transcript, TranscriptStyle, TurnInfo, TurnOptions, TurnResult, TurnSessionOptions, VadInfo,
+    VadOptions, VadResult, VadSegment, VadSessionOptions, VoxtralRealtimeStreamOptions,
+    WhisperRunOptions, Word,
 };
 
 pub use backend::{

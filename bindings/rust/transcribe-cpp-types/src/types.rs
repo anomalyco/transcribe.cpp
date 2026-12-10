@@ -120,6 +120,24 @@ pub enum TranscriptStyle {
     Clean,
 }
 
+/// How a model applies [`RunOptions::allowed_languages`](crate::RunOptions::allowed_languages)
+/// (`Capabilities::allowed_languages`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AllowedLanguages {
+    /// The list is ignored.
+    #[default]
+    None,
+    /// The model's own language decision is restricted to the list, then the
+    /// run decodes as if that language were the hint. The pick is reported in
+    /// `Transcript::language`, its evidence in `language_allowed_mass` and
+    /// `language_fell_back`.
+    Pick,
+    /// The model takes no language; output tokens in writing systems none of
+    /// the listed languages use are masked. No language is reported.
+    Script,
+}
+
 /// Which compute backend to request when loading a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

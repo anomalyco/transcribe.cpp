@@ -252,6 +252,10 @@ impl Session {
             text: owned_str(unsafe { sys::transcribe_full_text(self.ptr) }),
             raw_text: owned_str(unsafe { sys::transcribe_raw_text(self.ptr) }),
             language: owned_opt_str(unsafe { sys::transcribe_detected_language(self.ptr) }),
+            language_allowed_mass: finite(unsafe {
+                sys::transcribe_language_allowed_mass(self.ptr)
+            }),
+            language_fell_back: unsafe { sys::transcribe_language_fell_back(self.ptr) },
             timestamp_kind: TimestampKind::from_raw(unsafe {
                 sys::transcribe_returned_timestamp_kind(self.ptr)
             }),
@@ -312,6 +316,10 @@ impl Session {
             language: owned_opt_str(unsafe {
                 sys::transcribe_batch_detected_language(self.ptr, i)
             }),
+            language_allowed_mass: finite(unsafe {
+                sys::transcribe_batch_language_allowed_mass(self.ptr, i)
+            }),
+            language_fell_back: unsafe { sys::transcribe_batch_language_fell_back(self.ptr, i) },
             timestamp_kind: TimestampKind::from_raw(unsafe {
                 sys::transcribe_batch_returned_timestamp_kind(self.ptr, i)
             }),
@@ -371,12 +379,25 @@ type RunParamsBundle = (
     PromptingKeepalive,
 );
 
-/// Owns the buffers behind the prompting pointers of a `transcribe_run_params`.
+/// Owns the buffers behind the prompting and allowed-languages pointers of a
+/// `transcribe_run_params`.
 struct PromptingKeepalive {
     _terms: Vec<CString>,
     _term_ptrs: Vec<*const std::os::raw::c_char>,
     _prompt: Option<CString>,
     _prefix: Option<CString>,
+    _allowed: Vec<CString>,
+    _allowed_ptrs: Vec<*const std::os::raw::c_char>,
+    _fallback: Option<CString>,
+}
+
+/// NaN (the C "not computed" sentinel) as `None`.
+fn finite(v: f32) -> Option<f32> {
+    if v.is_nan() {
+        None
+    } else {
+        Some(v)
+    }
 }
 
 /// Build `transcribe_run_params` from options. The returned keepalives own the
@@ -423,11 +444,37 @@ fn build_run_params(o: &RunOptions) -> Result<RunParamsBundle> {
     params.n_vocabulary = clamp_len(term_ptrs.len())?;
     params.prompt = prompt.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
     params.prefix = prefix.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+
+    let allowed = o
+        .allowed_languages
+        .iter()
+        .flatten()
+        .map(|c| CString::new(c.as_str()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let allowed_ptrs: Vec<*const std::os::raw::c_char> =
+        allowed.iter().map(|c| c.as_ptr()).collect();
+    let fallback = o
+        .fallback_language
+        .as_deref()
+        .map(CString::new)
+        .transpose()?;
+    params.allowed_languages = if allowed_ptrs.is_empty() {
+        std::ptr::null()
+    } else {
+        allowed_ptrs.as_ptr()
+    };
+    params.n_allowed_languages = clamp_len(allowed_ptrs.len())?;
+    params.fallback_language = fallback.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    params.min_allowed_mass = o.min_allowed_mass.unwrap_or(0.0);
+
     let prompting = PromptingKeepalive {
         _terms: terms,
         _term_ptrs: term_ptrs,
         _prompt: prompt,
         _prefix: prefix,
+        _allowed: allowed,
+        _allowed_ptrs: allowed_ptrs,
+        _fallback: fallback,
     };
 
     Ok((params, lang, target, family, prompting))
@@ -636,5 +683,64 @@ mod tests {
             assert_eq!(params.transcript_style.0, raw);
         }
         assert_eq!(Feature::TranscriptStyle.to_raw().0, 11);
+    }
+
+    #[test]
+    fn allowed_languages_materialize_into_run_params() {
+        let (params, ..) = build_run_params(&RunOptions::default()).unwrap();
+        assert!(params.allowed_languages.is_null());
+        assert_eq!(params.n_allowed_languages, 0);
+        assert!(params.fallback_language.is_null());
+        assert_eq!(params.min_allowed_mass, 0.0);
+
+        let options = RunOptions {
+            allowed_languages: Some(vec!["en".into(), "es-MX".into()]),
+            fallback_language: Some("es".into()),
+            min_allowed_mass: Some(0.8),
+            ..Default::default()
+        };
+        let (params, .., keep) = build_run_params(&options).unwrap();
+        assert_eq!(params.n_allowed_languages, 2);
+        let codes: Vec<String> = (0..2)
+            .map(|i| owned_str(unsafe { *params.allowed_languages.add(i) }))
+            .collect();
+        assert_eq!(codes, ["en", "es-MX"]);
+        assert_eq!(owned_str(params.fallback_language), "es");
+        assert_eq!(params.min_allowed_mass, 0.8);
+        drop(keep);
+
+        // An empty list is no restriction, like None.
+        let empty = RunOptions {
+            allowed_languages: Some(Vec::new()),
+            ..Default::default()
+        };
+        let (params, ..) = build_run_params(&empty).unwrap();
+        assert!(params.allowed_languages.is_null());
+        assert_eq!(params.n_allowed_languages, 0);
+
+        assert!(build_run_params(&RunOptions {
+            allowed_languages: Some(vec!["e\0n".into()]),
+            ..Default::default()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn allowed_languages_mode_from_raw() {
+        use sys::transcribe_allowed_languages_mode as M;
+        use transcribe_cpp_types::AllowedLanguages;
+        assert_eq!(
+            AllowedLanguages::from_raw(M::TRANSCRIBE_ALLOWED_LANGUAGES_NONE),
+            AllowedLanguages::None
+        );
+        assert_eq!(
+            AllowedLanguages::from_raw(M::TRANSCRIBE_ALLOWED_LANGUAGES_PICK),
+            AllowedLanguages::Pick
+        );
+        assert_eq!(
+            AllowedLanguages::from_raw(M::TRANSCRIBE_ALLOWED_LANGUAGES_SCRIPT),
+            AllowedLanguages::Script
+        );
+        assert_eq!(AllowedLanguages::from_raw(M(99)), AllowedLanguages::None);
     }
 }

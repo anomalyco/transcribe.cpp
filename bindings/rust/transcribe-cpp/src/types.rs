@@ -16,8 +16,8 @@
 
 use transcribe_cpp_sys as sys;
 use transcribe_cpp_types::{
-    Backend, CommitPolicy, Diarize, ExtSlot, Feature, Itn, KvType, Pnc, StreamState, Task,
-    TimestampKind, TranscriptStyle,
+    AllowedLanguages, Backend, CommitPolicy, Diarize, ExtSlot, Feature, Itn, KvType, Pnc,
+    StreamState, Task, TimestampKind, TranscriptStyle,
 };
 
 /// Convert a plain-data value into its C representation.
@@ -62,6 +62,18 @@ impl FromRaw<sys::transcribe_timestamp_kind> for TimestampKind {
             K::TRANSCRIBE_TIMESTAMPS_TOKEN => TimestampKind::Token,
             // includes TRANSCRIBE_TIMESTAMPS_NONE and any unknown value
             _ => TimestampKind::None,
+        }
+    }
+}
+
+impl FromRaw<sys::transcribe_allowed_languages_mode> for AllowedLanguages {
+    fn from_raw(raw: sys::transcribe_allowed_languages_mode) -> Self {
+        use sys::transcribe_allowed_languages_mode as M;
+        match raw {
+            M::TRANSCRIBE_ALLOWED_LANGUAGES_PICK => AllowedLanguages::Pick,
+            M::TRANSCRIBE_ALLOWED_LANGUAGES_SCRIPT => AllowedLanguages::Script,
+            // includes TRANSCRIBE_ALLOWED_LANGUAGES_NONE and any unknown value
+            _ => AllowedLanguages::None,
         }
     }
 }
