@@ -62,15 +62,16 @@ Each per-variant page has direct download links.
 | `el` | Greek      | `ar` | Arabic     |
 
 Pass the language with `-l <code>` (API: `language`). Without a hint the
-model runs in **auto** mode (the `<|unklang|>` prompt). Auto mode has two
-limits:
+model runs in **auto** mode (the `<|unklang|>` prompt). In auto mode:
 
-- **The detected language is not reported.** The model never emits a
-  language token, so `transcribe_detected_language()` stays empty.
-- **Auto cannot be restricted to a subset of languages.** If you need that,
-  run a language-ID model first (the LANGID role with an `allowed` list,
-  e.g. [`lang-id-voxlingua107-ecapa`](lang-id-voxlingua107-ecapa.md)) and
-  pass the chosen language explicitly.
+- **The detected language is reported** by `transcribe_detected_language()`:
+  the argmax of the prefill's logits at the language slot (the row that
+  predicts it). The model never emits a language token, and decoding still
+  uses `<|unklang|>`, so the transcript is unchanged.
+- **Auto can be restricted to a subset of languages** with
+  `allowed_languages` (`--allowed-languages en,es`): the same language-slot
+  scores pick the best listed language, and the run decodes as if it were the
+  hint. See [`docs/allowed-languages.md`](../allowed-languages.md).
 
 Any other language code is rejected with `TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE`.
 Chinese and Japanese transcripts are joined without spaces.

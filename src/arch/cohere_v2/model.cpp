@@ -16,6 +16,7 @@
 #include "gguf.h"
 #include "longform.h"
 #include "text.h"
+#include "transcribe-allowed-languages.h"
 #include "transcribe-arch.h"
 #include "transcribe-backend.h"
 #include "transcribe-batch-util.h"
@@ -489,10 +490,16 @@ transcribe_status init_context(transcribe_model *                model,
 struct RunConfig {
     std::vector<int32_t>      prompt;
     std::string               language;  // a code, or "auto"
-    transcribe_timestamp_kind ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
-    DumpLevel                 dump    = DumpLevel::None;
-    int                       cap     = 0;  // total sequence cap (prompt included)
-    ggml_type                 kv_type = GGML_TYPE_F32;
+    // run_params::allowed_languages on auto: indices into
+    // hp.prompt_languages (empty = no restriction), the fallback among them
+    // (-1 = none) and the allowed-mass threshold.
+    std::vector<int>          allowed;
+    int                       fallback = -1;
+    float                     min_mass = 0.0f;
+    transcribe_timestamp_kind ts_kind  = TRANSCRIBE_TIMESTAMPS_WORD;
+    DumpLevel                 dump     = DumpLevel::None;
+    int                       cap      = 0;  // total sequence cap (prompt included)
+    ggml_type                 kv_type  = GGML_TYPE_F32;
 
     bool want_words() const { return ts_kind == TRANSCRIBE_TIMESTAMPS_WORD; }
 };
@@ -515,6 +522,20 @@ DumpLevel resolve_dump_level() {
         log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: unknown TRANSCRIBE_COHERE_V2_DUMP_LEVEL=%s; dumping nothing", kTag, v);
     }
     return DumpLevel::None;
+}
+
+// The language slot's allowed-mass threshold (measured on the 76-clip
+// allowlist set: in-list >= 0.979, out-of-list <= 0.832 on short clips).
+constexpr float k_min_allowed_mass = 0.9f;
+
+// The run config with the language slot set to prompt language "index", as
+// if it had been the hint.
+RunConfig with_language(const RunConfig & rc, const HParams & hp, int index) {
+    RunConfig out     = rc;
+    out.language      = hp.prompt_languages[static_cast<size_t>(index)];
+    out.prompt.back() = hp.prompt_language_ids[static_cast<size_t>(index)];
+    out.allowed.clear();
+    return out;
 }
 
 transcribe_status make_run_config(CohereV2Session *             s,
@@ -552,6 +573,9 @@ transcribe_status make_run_config(CohereV2Session *             s,
     if (params == nullptr || params->language == nullptr || params->language[0] == '\0') {
         rc.language = "auto";
         rc.prompt.push_back(hp.prompt_auto_language_id);
+        rc.allowed  = transcribe::allowed::resolve(hp.prompt_languages, params);
+        rc.fallback = transcribe::allowed::resolve_fallback(hp.prompt_languages, rc.allowed, params);
+        rc.min_mass = transcribe::allowed::min_mass(params, k_min_allowed_mass);
     } else {
         rc.language     = params->language;
         int32_t lang_id = -1;
@@ -848,14 +872,26 @@ struct StreamOut {
     std::vector<int32_t> generated;  // without eos
     bool                 eos       = false;
     bool                 truncated = false;
+    // The prefill's logits at the prompt's language slot (row P-2, which
+    // predicts it) over hp.prompt_language_ids, when requested.
+    std::vector<float>   lang_scores;
 };
 
 struct DecodeRequest {
-    const std::vector<int32_t> * prompt    = nullptr;
-    int                          cap       = 0;
-    ggml_type                    kv_type   = GGML_TYPE_F32;
-    DumpLevel                    dump      = DumpLevel::None;  // single stream only
-    bool                         long_form = false;
+    const std::vector<int32_t> *              prompt         = nullptr;
+    // Per-stream prompts (same length as *prompt) overriding it, or null.
+    const std::vector<std::vector<int32_t>> * prompts        = nullptr;
+    int                                       cap            = 0;
+    ggml_type                                 kv_type        = GGML_TYPE_F32;
+    DumpLevel                                 dump           = DumpLevel::None;  // single stream only
+    bool                                      long_form      = false;
+    // Fill StreamOut::lang_scores from the prefill.
+    bool                                      lang_scores    = false;
+    // Stop after the prefill (implies lang_scores): the language probe.
+    bool                                      probe_only     = false;
+    // The caches already hold these streams' cross K/V (a probe just ran on
+    // the same encoder outputs): skip recomputing it.
+    bool                                      reuse_cross_kv = false;
 };
 
 KvCache *
@@ -924,6 +960,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         }
         streams[b].cache  = c;
         streams[b].n_past = 0;
+        if (req.reuse_cross_kv) {
+            continue;
+        }
         // Cross K/V from the enc_dec projection of the valid frames.
         if (const auto st = new_compute_ctx(s, 4096, 1024); st != TRANSCRIBE_OK) {
             return st;
@@ -965,7 +1004,8 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         std::vector<int32_t> toks;
         toks.reserve(static_cast<size_t>(P) * B);
         for (int b = 0; b < B; ++b) {
-            toks.insert(toks.end(), prompt.begin(), prompt.end());
+            const std::vector<int32_t> & pb = req.prompts != nullptr ? (*req.prompts)[static_cast<size_t>(b)] : prompt;
+            toks.insert(toks.end(), pb.begin(), pb.end());
         }
         if (const auto st = alloc_and_compute(
                 s, dg.graph, [&]() { fill_decode_inputs(dg, hp, streams, P, toks); }, "prefill");
@@ -975,6 +1015,26 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         dump_list(dg.dumps);
         if (single && req.long_form && req.dump != DumpLevel::None) {
             transcribe::debug::dump_tensor("dec.logits_raw", dg.logits, kTag);
+        }
+        if ((req.lang_scores || req.probe_only) && P >= 2) {
+            // Row P-2 (the style token) predicts the language slot.
+            const int64_t      V = dg.logits->ne[0];
+            std::vector<float> row(static_cast<size_t>(V));
+            for (int b = 0; b < B; ++b) {
+                const size_t off = (static_cast<size_t>(b) * P + static_cast<size_t>(P - 2)) * dg.logits->nb[1];
+                ggml_backend_tensor_get(dg.logits, row.data(), off, row.size() * sizeof(float));
+                auto & ls = outs[b].lang_scores;
+                ls.assign(hp.prompt_language_ids.size(), -INFINITY);
+                for (size_t i = 0; i < hp.prompt_language_ids.size(); ++i) {
+                    const int32_t id = hp.prompt_language_ids[i];
+                    if (id >= 0 && id < V) {
+                        ls[i] = row[static_cast<size_t>(id)];
+                    }
+                }
+            }
+        }
+        if (req.probe_only) {
+            return TRANSCRIBE_OK;
         }
         std::vector<int32_t> am(static_cast<size_t>(P) * B);
         ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
@@ -1267,12 +1327,45 @@ void log_alignment_errors(const std::vector<PieceResult> & pieces) {
 // Transcribes one recording (chunked when long) into the session's result
 // slot. Returns OK, ABORTED (partial result kept), OUTPUT_TRUNCATED (result
 // kept), or an error.
+// The language a decode should use: the restricted pick from the probe's
+// language-slot scores. Fills the result's evidence fields.
+template <typename Result>
+RunConfig pick_language(const RunConfig &          rc,
+                        const HParams &            hp,
+                        const std::vector<float> & scores,
+                        size_t                     n_samples,
+                        Result &                   out) {
+    const transcribe::allowed::Pick p =
+        transcribe::allowed::pick(scores.data(), scores.size(), rc.allowed, rc.fallback, rc.min_mass,
+                                  n_samples < static_cast<size_t>(transcribe::allowed::k_min_judge_samples));
+    if (p.index < 0) {
+        return rc;
+    }
+    out.detected_language     = hp.prompt_languages[static_cast<size_t>(p.index)];
+    out.language_allowed_mass = p.mass;
+    out.language_fell_back    = p.fell_back;
+    return with_language(rc, hp, p.index);
+}
+
+// Plain auto: report the language slot's argmax without changing the decode
+// (the prompt keeps <|unklang|>).
+template <typename Result> void report_language(const HParams & hp, const std::vector<float> & scores, Result & out) {
+    if (scores.empty()) {
+        return;
+    }
+    const size_t best = static_cast<size_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+    if (std::isfinite(scores[best])) {
+        out.detected_language = hp.prompt_languages[best];
+    }
+}
+
 transcribe_status transcribe_one(CohereV2Session * s,
                                  CohereV2Model *   m,
                                  const float *     pcm,
                                  size_t            n_samples,
-                                 const RunConfig & rc,
+                                 const RunConfig & rc_in,
                                  bool              allow_dumps) {
+    RunConfig       rc = rc_in;
     const HParams & hp = m->hparams;
     ChunkerParams   cp;
     cp.sample_rate      = hp.fe_sample_rate;
@@ -1343,12 +1436,33 @@ transcribe_status transcribe_one(CohereV2Session * s,
         const int64_t          t_dec0 = ggml_time_us();
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
-        dr.prompt    = &rc.prompt;
-        dr.cap       = rc.cap;
-        dr.kv_type   = rc.kv_type;
-        dr.dump      = dump;
-        dr.long_form = long_form;
-        st           = decode_streams(s, m, { &enc }, dr, outs);
+        dr.prompt             = &rc.prompt;
+        dr.cap                = rc.cap;
+        dr.kv_type            = rc.kv_type;
+        dr.dump               = dump;
+        dr.long_form          = long_form;
+        // The language is decided on the first piece and kept for the rest,
+        // like a hint.
+        const bool first_auto = ci == 0 && rc.language == "auto";
+        if (first_auto && !rc.allowed.empty()) {
+            DecodeRequest probe = dr;
+            probe.probe_only    = true;
+            probe.dump          = DumpLevel::None;
+            st                  = decode_streams(s, m, { &enc }, probe, outs);
+            if (st == TRANSCRIBE_OK && !outs.empty()) {
+                rc                = pick_language(rc, hp, outs[0].lang_scores, n_samples, *s);
+                dr.prompt         = &rc.prompt;
+                dr.reuse_cross_kv = true;
+            }
+        } else if (first_auto) {
+            dr.lang_scores = true;
+        }
+        if (st == TRANSCRIBE_OK) {
+            st = decode_streams(s, m, { &enc }, dr, outs);
+        }
+        if (dr.lang_scores && st == TRANSCRIBE_OK && !outs.empty()) {
+            report_language(hp, outs[0].lang_scores, *s);
+        }
         if (!outs.empty()) {
             pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
             pr.truncated = outs[0].truncated;
@@ -1463,15 +1577,17 @@ transcribe_status run_batch(transcribe_session *          session,
             s->batch_results.push_back(std::move(results[i]));
         }
         if (!s->batch_results.empty()) {
-            const auto & r0      = s->batch_results[0];
-            s->segments          = r0.segments;
-            s->words             = r0.words;
-            s->tokens            = r0.tokens;
-            s->full_text         = r0.full_text;
-            s->raw_text          = r0.raw_text;
-            s->result_kind       = r0.result_kind;
-            s->has_result        = r0.has_result;
-            s->detected_language = r0.detected_language;
+            const auto & r0          = s->batch_results[0];
+            s->segments              = r0.segments;
+            s->words                 = r0.words;
+            s->tokens                = r0.tokens;
+            s->full_text             = r0.full_text;
+            s->raw_text              = r0.raw_text;
+            s->result_kind           = r0.result_kind;
+            s->has_result            = r0.has_result;
+            s->detected_language     = r0.detected_language;
+            s->language_allowed_mass = r0.language_allowed_mass;
+            s->language_fell_back    = r0.language_fell_back;
         }
         s->was_truncated = any_trunc;
     };
@@ -1519,10 +1635,33 @@ transcribe_status run_batch(transcribe_session *          session,
         const int64_t          t_dec0 = ggml_time_us();
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
-        dr.prompt          = &rc.prompt;
-        dr.cap             = rc.cap;
-        dr.kv_type         = rc.kv_type;
-        const auto    st   = decode_streams(s, m, ep, dr, outs);
+        dr.prompt  = &rc.prompt;
+        dr.cap     = rc.cap;
+        dr.kv_type = rc.kv_type;
+        // Per-utterance run configs: a restricted pick may choose a
+        // different language for each utterance.
+        std::vector<RunConfig>            urc(ok_idx.size(), rc);
+        std::vector<std::vector<int32_t>> uprompts;
+        transcribe_status                 st = TRANSCRIBE_OK;
+        if (rc.language == "auto" && !rc.allowed.empty()) {
+            DecodeRequest probe = dr;
+            probe.probe_only    = true;
+            st                  = decode_streams(s, m, ep, probe, outs);
+            if (st == TRANSCRIBE_OK) {
+                for (size_t i = 0; i < ok_idx.size() && i < outs.size(); ++i) {
+                    const int b = ok_idx[i];
+                    urc[i] = pick_language(rc, hp, outs[i].lang_scores, static_cast<size_t>(n_samples[b]), results[b]);
+                    uprompts.push_back(urc[i].prompt);
+                }
+                dr.prompts        = &uprompts;
+                dr.reuse_cross_kv = true;
+            }
+        } else if (rc.language == "auto") {
+            dr.lang_scores = true;
+        }
+        if (st == TRANSCRIBE_OK) {
+            st = decode_streams(s, m, ep, dr, outs);
+        }
         const int64_t dt   = ggml_time_us() - t_dec0;
         const int64_t dper = dt / static_cast<int64_t>(ok_idx.size());
         for (size_t i = 0; i < ok_idx.size(); ++i) {
@@ -1535,12 +1674,15 @@ transcribe_status run_batch(transcribe_session *          session,
             pr.text        = m->text.decode(outs[i].generated.data(), outs[i].generated.size());
             pr.truncated   = outs[i].truncated;
             if (st == TRANSCRIBE_OK && rc.want_words()) {
-                align_piece(m, rc, encs[b], false, pr);
+                align_piece(m, urc[i], encs[b], false, pr);
             }
             std::vector<PieceResult> pieces{ std::move(pr) };
             log_alignment_errors(pieces);
             auto & rs = results[b];
-            assemble_result(m, rc, pieces, rs);
+            assemble_result(m, urc[i], pieces, rs);
+            if (dr.lang_scores && st == TRANSCRIBE_OK) {
+                report_language(hp, outs[i].lang_scores, rs);
+            }
             rs.t_mel_us    = encs[b].mel_us;
             rs.t_encode_us = encs[b].enc_us;
             rs.t_decode_us = dper;

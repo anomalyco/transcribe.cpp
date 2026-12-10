@@ -9,14 +9,16 @@ namespace transcribe::cohere_v2 {
 void apply_family_invariants(transcribe_model & model) {
     transcribe_capabilities & caps = model.caps;
 
-    caps.native_sample_rate = 16000;
-    caps.supports_translate = false;
+    caps.native_sample_rate     = 16000;
+    caps.supports_translate     = false;
     // Word times from the CTC head + word boundary head (10 ms). Segment
     // timing is the audio span of each (long-form) piece.
-    caps.max_timestamp_kind = TRANSCRIBE_TIMESTAMPS_WORD;
+    caps.max_timestamp_kind     = TRANSCRIBE_TIMESTAMPS_WORD;
     // Long audio is chunked (energy chunker), so there is no hard input
     // length; see model.cpp's input contract.
-    caps.max_audio_ms       = 0;
+    caps.max_audio_ms           = 0;
+    // On auto the language slot's scores restrict to allowed_languages.
+    caps.allowed_languages_mode = TRANSCRIBE_ALLOWED_LANGUAGES_PICK;
 
     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_CANCELLATION, true);
     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_LONG_FORM, true);
