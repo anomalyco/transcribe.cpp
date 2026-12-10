@@ -5613,10 +5613,10 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         // cache invariant limits for idle buffer-type queries
-        vk_instance.min_storage_buffer_offset_alignment[idx] = device->properties.limits.minStorageBufferOffsetAlignment;
-        vk_instance.suballocation_block_sizes[idx] = device->suballocation_block_size;
+        vk_instance.min_storage_buffer_offset_alignment[idx].store(device->properties.limits.minStorageBufferOffsetAlignment, std::memory_order_release);
+        vk_instance.suballocation_block_sizes[idx].store(device->suballocation_block_size, std::memory_order_release);
         if (idx == 0) {
-            vk_instance.host_min_memory_map_alignment = device->properties.limits.minMemoryMapAlignment;
+            vk_instance.host_min_memory_map_alignment.store(device->properties.limits.minMemoryMapAlignment, std::memory_order_release);
         }
 
         // publish the device only when it is fully built
@@ -5647,7 +5647,7 @@ void ggml_vk_try_release_device(size_t idx) {
         if (!dev_lock.owns_lock()) {
             return;
         }
-        const long expected = 1 + (slot->sync_staging ? 1 : 0);
+        const long expected = 1 + ((slot->sync_staging && slot->sync_staging->device) ? 1 : 0);
         if (slot.use_count() != expected) {
             return;
         }
@@ -14401,27 +14401,37 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
         return nullptr;
     }
 
+    const bool has_device_ref = dev_buffer && dev_buffer->device;
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(dev, std::move(dev_buffer), ctx->name);
+
+    if (!has_device_ref) {
+        dev.reset();
+        ggml_vk_try_release_device(ctx->idx);
+    }
 
     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
 }
 
 size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
-    if (vk_instance.min_storage_buffer_offset_alignment[ctx->idx] == 0) {
+    size_t val = vk_instance.min_storage_buffer_offset_alignment[ctx->idx].load(std::memory_order_acquire);
+    if (val == 0) {
         ggml_vk_get_device(ctx->idx);
         ggml_vk_try_release_device(ctx->idx);
+        val = vk_instance.min_storage_buffer_offset_alignment[ctx->idx].load(std::memory_order_acquire);
     }
-    return vk_instance.min_storage_buffer_offset_alignment[ctx->idx];
+    return val;
 }
 
 size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
-    if (vk_instance.suballocation_block_sizes[ctx->idx] == 0) {
+    size_t val = vk_instance.suballocation_block_sizes[ctx->idx].load(std::memory_order_acquire);
+    if (val == 0) {
         ggml_vk_get_device(ctx->idx);
         ggml_vk_try_release_device(ctx->idx);
+        val = vk_instance.suballocation_block_sizes[ctx->idx].load(std::memory_order_acquire);
     }
-    return vk_instance.suballocation_block_sizes[ctx->idx];
+    return val;
 }
 
 size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
@@ -14485,21 +14495,25 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
 }
 
 static size_t ggml_backend_vk_host_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-    if (vk_instance.host_min_memory_map_alignment == 0) {
+    size_t val = vk_instance.host_min_memory_map_alignment.load(std::memory_order_acquire);
+    if (val == 0) {
         ggml_vk_get_device(0);
         ggml_vk_try_release_device(0);
+        val = vk_instance.host_min_memory_map_alignment.load(std::memory_order_acquire);
     }
-    return vk_instance.host_min_memory_map_alignment;
+    return val;
 
     UNUSED(buft);
 }
 
 static size_t ggml_backend_vk_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
-    if (vk_instance.suballocation_block_sizes[0] == 0) {
+    size_t val = vk_instance.suballocation_block_sizes[0].load(std::memory_order_acquire);
+    if (val == 0) {
         ggml_vk_get_device(0);
         ggml_vk_try_release_device(0);
+        val = vk_instance.suballocation_block_sizes[0].load(std::memory_order_acquire);
     }
-    return vk_instance.suballocation_block_sizes[0];
+    return val;
 
     UNUSED(buft);
 }

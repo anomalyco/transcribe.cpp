@@ -289,6 +289,23 @@ int main() {
     }
     CHECK(log_count("ggml_vulkan: destroy device") == 1);
 
+    // ggml_backend_buft_alloc_buffer short-circuits size==0 before calling Vulkan
+    log_clear();
+    ggml_backend_buffer_t zero_dummy = ggml_backend_buft_alloc_buffer(dev_buft, 0);
+    CHECK(zero_dummy != nullptr);
+    CHECK(log_count("ggml_vulkan: initializing device") == 0);
+    CHECK(log_count("ggml_vulkan: destroy device") == 0);
+    if (zero_dummy != nullptr) {
+        transcribe::safe_buffer_free(zero_dummy);
+    }
+
+    // Failed allocation from idle must release the newly initialized VkDevice
+    log_clear();
+    ggml_backend_buffer_t fail_buf = ggml_backend_buft_alloc_buffer(dev_buft, SIZE_MAX / 2);
+    CHECK(fail_buf == nullptr);
+    CHECK(log_count("ggml_vulkan: initializing device") == 1);
+    CHECK(log_count("ggml_vulkan: destroy device") == 1);
+
     // ---------------------------------------------------------------
     // Check 3d: Pinned host buffer used for device transfer outlives backend
     // ---------------------------------------------------------------

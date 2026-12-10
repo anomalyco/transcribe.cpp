@@ -46,7 +46,7 @@ index ea3b3b4b..e6682df5 100644
  void ggml_vk_instance_init();
  void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx);
 diff --git a/src/ggml-vulkan/ggml-vulkan-types.h b/src/ggml-vulkan/ggml-vulkan-types.h
-index a1e52363..cda8600c 100644
+index a1e52363..15e8158f 100644
 --- a/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/src/ggml-vulkan/ggml-vulkan-types.h
 @@ -320,7 +320,7 @@ typedef std::weak_ptr<vk_buffer_struct> vk_buffer_ref;
@@ -83,14 +83,14 @@ index a1e52363..cda8600c 100644
 +    ggml_backend_buffer_type buffer_types[GGML_VK_MAX_DEVICES] = {};
 +    ggml_backend_vk_buffer_type_context buffer_type_ctxs[GGML_VK_MAX_DEVICES];
 +    bool buffer_types_initialized[GGML_VK_MAX_DEVICES] = {};
-+    size_t min_storage_buffer_offset_alignment[GGML_VK_MAX_DEVICES] = {};
-+    size_t suballocation_block_sizes[GGML_VK_MAX_DEVICES] = {};
-+    size_t host_min_memory_map_alignment = 0;
++    std::atomic<size_t> min_storage_buffer_offset_alignment[GGML_VK_MAX_DEVICES] = {};
++    std::atomic<size_t> suballocation_block_sizes[GGML_VK_MAX_DEVICES] = {};
++    std::atomic<size_t> host_min_memory_map_alignment { 0 };
  
      std::vector<vk_host_allocation> host_allocations;
      std::shared_mutex               host_allocations_mutex;
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index 07f5d624..f1d330f5 100644
+index 07f5d624..272c330f 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -4580,11 +4580,11 @@ static void ggml_vk_device_start_keepalive(vk_device& device);
@@ -125,10 +125,10 @@ index 07f5d624..f1d330f5 100644
          }
  
 +        // cache invariant limits for idle buffer-type queries
-+        vk_instance.min_storage_buffer_offset_alignment[idx] = device->properties.limits.minStorageBufferOffsetAlignment;
-+        vk_instance.suballocation_block_sizes[idx] = device->suballocation_block_size;
++        vk_instance.min_storage_buffer_offset_alignment[idx].store(device->properties.limits.minStorageBufferOffsetAlignment, std::memory_order_release);
++        vk_instance.suballocation_block_sizes[idx].store(device->suballocation_block_size, std::memory_order_release);
 +        if (idx == 0) {
-+            vk_instance.host_min_memory_map_alignment = device->properties.limits.minMemoryMapAlignment;
++            vk_instance.host_min_memory_map_alignment.store(device->properties.limits.minMemoryMapAlignment, std::memory_order_release);
 +        }
 +
          // publish the device only when it is fully built
@@ -157,7 +157,7 @@ index 07f5d624..f1d330f5 100644
 +        if (!dev_lock.owns_lock()) {
 +            return;
 +        }
-+        const long expected = 1 + (slot->sync_staging ? 1 : 0);
++        const long expected = 1 + ((slot->sync_staging && slot->sync_staging->device) ? 1 : 0);
 +        if (slot.use_count() != expected) {
 +            return;
 +        }
@@ -183,7 +183,7 @@ index 07f5d624..f1d330f5 100644
  }
  
  void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
-@@ -14357,26 +14391,37 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
+@@ -14357,26 +14391,47 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
      VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
      ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
  
@@ -199,7 +199,13 @@ index 07f5d624..f1d330f5 100644
      }
  
 -    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
++    const bool has_device_ref = dev_buffer && dev_buffer->device;
 +    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(dev, std::move(dev_buffer), ctx->name);
++
++    if (!has_device_ref) {
++        dev.reset();
++        ggml_vk_try_release_device(ctx->idx);
++    }
  
      return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
  }
@@ -207,25 +213,29 @@ index 07f5d624..f1d330f5 100644
  size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
      ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
 -    return ctx->device->properties.limits.minStorageBufferOffsetAlignment;
-+    if (vk_instance.min_storage_buffer_offset_alignment[ctx->idx] == 0) {
++    size_t val = vk_instance.min_storage_buffer_offset_alignment[ctx->idx].load(std::memory_order_acquire);
++    if (val == 0) {
 +        ggml_vk_get_device(ctx->idx);
 +        ggml_vk_try_release_device(ctx->idx);
++        val = vk_instance.min_storage_buffer_offset_alignment[ctx->idx].load(std::memory_order_acquire);
 +    }
-+    return vk_instance.min_storage_buffer_offset_alignment[ctx->idx];
++    return val;
  }
  
  size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
      ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
 -    return ctx->device->suballocation_block_size;
-+    if (vk_instance.suballocation_block_sizes[ctx->idx] == 0) {
++    size_t val = vk_instance.suballocation_block_sizes[ctx->idx].load(std::memory_order_acquire);
++    if (val == 0) {
 +        ggml_vk_get_device(ctx->idx);
 +        ggml_vk_try_release_device(ctx->idx);
++        val = vk_instance.suballocation_block_sizes[ctx->idx].load(std::memory_order_acquire);
 +    }
-+    return vk_instance.suballocation_block_sizes[ctx->idx];
++    return val;
  }
  
  size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-@@ -14390,9 +14435,22 @@ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
+@@ -14390,9 +14445,22 @@ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
  
      VK_LOG_DEBUG("ggml_backend_vk_buffer_type(" << dev_num << ")");
  
@@ -233,7 +243,8 @@ index 07f5d624..f1d330f5 100644
 +    GGML_ASSERT(dev_num < vk_instance.device_indices.size());
 +    GGML_ASSERT(dev_num < GGML_VK_MAX_DEVICES);
 +    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_vk_reg(), dev_num);
-+
+ 
+-    return &dev->buffer_type;
 +    std::lock_guard<std::mutex> lock(vk_instance.devices_mutex);
 +    if (!vk_instance.buffer_types_initialized[dev_num]) {
 +        vk_instance.buffer_type_ctxs[dev_num] = { GGML_VK_NAME + std::to_string(dev_num), dev_num };
@@ -244,37 +255,40 @@ index 07f5d624..f1d330f5 100644
 +        };
 +        vk_instance.buffer_types_initialized[dev_num] = true;
 +    }
- 
--    return &dev->buffer_type;
++
 +    return &vk_instance.buffer_types[dev_num];
  }
  
  static const char * ggml_backend_vk_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
-@@ -14427,13 +14485,21 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
+@@ -14427,13 +14495,25 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
  }
  
  static size_t ggml_backend_vk_host_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
 -    return vk_instance.devices[0]->properties.limits.minMemoryMapAlignment;
-+    if (vk_instance.host_min_memory_map_alignment == 0) {
++    size_t val = vk_instance.host_min_memory_map_alignment.load(std::memory_order_acquire);
++    if (val == 0) {
 +        ggml_vk_get_device(0);
 +        ggml_vk_try_release_device(0);
++        val = vk_instance.host_min_memory_map_alignment.load(std::memory_order_acquire);
 +    }
-+    return vk_instance.host_min_memory_map_alignment;
++    return val;
  
      UNUSED(buft);
  }
  
  static size_t ggml_backend_vk_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
 -    return vk_instance.devices[0]->suballocation_block_size;
-+    if (vk_instance.suballocation_block_sizes[0] == 0) {
++    size_t val = vk_instance.suballocation_block_sizes[0].load(std::memory_order_acquire);
++    if (val == 0) {
 +        ggml_vk_get_device(0);
 +        ggml_vk_try_release_device(0);
++        val = vk_instance.suballocation_block_sizes[0].load(std::memory_order_acquire);
 +    }
-+    return vk_instance.suballocation_block_sizes[0];
++    return val;
  
      UNUSED(buft);
  }
-@@ -14454,9 +14520,7 @@ ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type() {
+@@ -14454,9 +14534,7 @@ ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type() {
          /* .context  = */ nullptr,
      };
  
@@ -284,7 +298,7 @@ index 07f5d624..f1d330f5 100644
  
      return &ggml_backend_vk_buffer_type_host;
  }
-@@ -14470,17 +14534,20 @@ static const char * ggml_backend_vk_name(ggml_backend_t backend) {
+@@ -14470,17 +14548,20 @@ static const char * ggml_backend_vk_name(ggml_backend_t backend) {
  void ggml_backend_vk_free(ggml_backend_t backend) {
      ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
      VK_LOG_DEBUG("ggml_backend_vk_free(" << ctx->name << ")");
@@ -306,7 +320,7 @@ index 07f5d624..f1d330f5 100644
  }
  
  static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
-@@ -17435,7 +17502,7 @@ static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_ba
+@@ -17435,7 +17516,7 @@ static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_ba
      ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
      ggml_backend_vk_buffer_type_context * buft_ctx = (ggml_backend_vk_buffer_type_context *)buft->context;
  
@@ -315,7 +329,7 @@ index 07f5d624..f1d330f5 100644
  }
  
  static bool ggml_backend_vk_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-@@ -17454,6 +17521,7 @@ static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t
+@@ -17454,6 +17535,7 @@ static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t
      }
  
      // No events initially, they get created on demand
@@ -323,7 +337,7 @@ index 07f5d624..f1d330f5 100644
      vkev->has_event = false;
  
      vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
-@@ -17469,29 +17537,32 @@ static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t
+@@ -17469,29 +17551,32 @@ static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t
  
  static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
      ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
@@ -371,7 +385,7 @@ index 07f5d624..f1d330f5 100644
  
      // Only do something if the event has actually been used
      if (vkev->has_event) {
-@@ -17529,6 +17600,8 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
+@@ -17529,6 +17614,8 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
      vk_buffer buf = ggml_vk_buffer_from_host_ptr(device, ptr, size);
  
      if (!buf) {
@@ -380,7 +394,7 @@ index 07f5d624..f1d330f5 100644
          return {};
      }
  
-@@ -17855,32 +17928,37 @@ vk_device_struct::~vk_device_struct() {
+@@ -17855,32 +17942,37 @@ vk_device_struct::~vk_device_struct() {
      }
  
      VK_LOG_DEBUG("destroy device " << name);

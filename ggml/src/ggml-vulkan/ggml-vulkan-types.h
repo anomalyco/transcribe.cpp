@@ -1423,9 +1423,9 @@ struct vk_instance_t {
     ggml_backend_buffer_type buffer_types[GGML_VK_MAX_DEVICES] = {};
     ggml_backend_vk_buffer_type_context buffer_type_ctxs[GGML_VK_MAX_DEVICES];
     bool buffer_types_initialized[GGML_VK_MAX_DEVICES] = {};
-    size_t min_storage_buffer_offset_alignment[GGML_VK_MAX_DEVICES] = {};
-    size_t suballocation_block_sizes[GGML_VK_MAX_DEVICES] = {};
-    size_t host_min_memory_map_alignment = 0;
+    std::atomic<size_t> min_storage_buffer_offset_alignment[GGML_VK_MAX_DEVICES] = {};
+    std::atomic<size_t> suballocation_block_sizes[GGML_VK_MAX_DEVICES] = {};
+    std::atomic<size_t> host_min_memory_map_alignment { 0 };
 
     std::vector<vk_host_allocation> host_allocations;
     std::shared_mutex               host_allocations_mutex;
