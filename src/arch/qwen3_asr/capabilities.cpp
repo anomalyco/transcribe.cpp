@@ -15,7 +15,9 @@ void apply_family_invariants(transcribe_model & model) {
 
     // Supports language auto-detect and a caller-supplied hint (caps.languages
     // lists the BCP-47 codes). Translation is not advertised.
-    caps.supports_translate = false;
+    caps.supports_translate     = false;
+    // On auto the "language X" prefix is restricted to allowed_languages.
+    caps.allowed_languages_mode = TRANSCRIBE_ALLOWED_LANGUAGES_PICK;
 
     // Cancellation is wired at the per-run level. No PNC/ITN toggle; the
     // Whisper-specific features do not apply here.

@@ -7,6 +7,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "qwen3_asr.h"
+#include "transcribe-allowed-languages.h"
 #include "transcribe-arch.h"
 #include "transcribe-backend.h"
 #include "transcribe-batch-util.h"
@@ -545,6 +546,117 @@ transcribe_status encode_language_prefix(const transcribe::Tokenizer & tok,
 
 namespace {  // reopen anon for the rest of the file's helpers.
 
+// run_params::allowed_languages on auto. The model writes
+// "language {Name}<asr_text>" first; the prompt is seeded with the token
+// prefix every "language {Name}" shares, the prefill's next-token logits score
+// each name's first remaining token ("None" too: the model's no-speech
+// answer), and the chosen name's remaining tokens + <asr_text> are forced
+// before free decoding continues. Threshold measured on the 76-clip allowlist
+// set with {en, es}: in-list >= 0.996 except one clip the model calls Arabic
+// unrestricted, out-of-list <= 0.81.
+constexpr float k_min_allowed_mass = 0.9f;
+
+struct LanguageChoice {
+    bool                              active = false;
+    std::vector<int32_t>              common;   // shared prefix, seeded into the prompt
+    std::vector<std::vector<int32_t>> rest;     // per candidate: tokens after the prefix
+    std::vector<std::string>          codes;    // candidate codes (the last is "None": "")
+    std::vector<int>                  allowed;  // indices into codes
+    int                               fallback    = -1;
+    float                             min_mass    = 0.0f;
+    int32_t                           asr_text_id = -1;
+};
+
+// Fills the choice when a restriction applies and every candidate's first
+// token after the shared prefix is distinct (else the restriction is skipped).
+transcribe_status prepare_language_choice(const transcribe::Tokenizer & tok,
+                                          const transcribe_run_params * params,
+                                          LanguageChoice &              out) {
+    out = LanguageChoice{};
+    if (!transcribe::allowed::requested(params)) {
+        return TRANSCRIBE_OK;
+    }
+    for (const auto & e : k_qwen3_asr_language_names) {
+        out.codes.emplace_back(e.bcp47);
+    }
+    out.allowed = transcribe::allowed::resolve(out.codes, params);
+    if (out.allowed.empty() || !tok.has_encoder()) {
+        return TRANSCRIBE_OK;
+    }
+    out.asr_text_id = tok.find("<asr_text>");
+    if (out.asr_text_id < 0) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    std::vector<std::vector<int32_t>> seqs;
+    for (const auto & e : k_qwen3_asr_language_names) {
+        std::vector<int32_t> ids;
+        if (const transcribe_status st = tok.encode(std::string("language ") + e.pub_name, ids); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        seqs.push_back(std::move(ids));
+    }
+    {
+        std::vector<int32_t> ids;
+        if (const transcribe_status st = tok.encode("language None", ids); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        seqs.push_back(std::move(ids));
+        out.codes.emplace_back();
+    }
+    size_t lcp = seqs[0].size();
+    for (const auto & s : seqs) {
+        size_t k = 0;
+        while (k < lcp && k < s.size() && s[k] == seqs[0][k]) {
+            ++k;
+        }
+        lcp = k;
+    }
+    std::vector<int32_t> firsts;
+    for (const auto & s : seqs) {
+        if (s.size() <= lcp) {
+            return TRANSCRIBE_OK;
+        }
+        const int32_t f = s[lcp];
+        if (std::find(firsts.begin(), firsts.end(), f) != firsts.end()) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                    "qwen3_asr: language names share a first token; allowed_languages ignored");
+            return TRANSCRIBE_OK;
+        }
+        firsts.push_back(f);
+        out.rest.emplace_back(s.begin() + static_cast<std::ptrdiff_t>(lcp), s.end());
+    }
+    out.common.assign(seqs[0].begin(), seqs[0].begin() + static_cast<std::ptrdiff_t>(lcp));
+    out.fallback = transcribe::allowed::resolve_fallback(out.codes, out.allowed, params);
+    out.min_mass = transcribe::allowed::min_mass(params, k_min_allowed_mass);
+    out.active   = true;
+    return TRANSCRIBE_OK;
+}
+
+// The forced tokens after the prefill (the chosen name's remaining tokens +
+// <asr_text>), and the result's language fields. When "None" (no speech) is
+// the model's unrestricted choice it is kept, as on plain auto.
+std::vector<int32_t> choose_language(const LanguageChoice & c,
+                                     const float *          logits,
+                                     int                    n_samples,
+                                     transcribe_session &   out) {
+    const size_t       n = c.rest.size();
+    std::vector<float> scores(n);
+    for (size_t i = 0; i < n; ++i) {
+        scores[i] = logits[c.rest[i][0]];
+    }
+    const transcribe::allowed::Pick p = transcribe::allowed::pick(scores.data(), n, c.allowed, c.fallback, c.min_mass,
+                                                                  n_samples < transcribe::allowed::k_min_judge_samples);
+    const size_t top            = static_cast<size_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+    const size_t none           = n - 1;
+    const size_t chosen         = top == none ? none : static_cast<size_t>(p.index);
+    out.language_allowed_mass   = p.mass;
+    out.language_fell_back      = chosen != none && p.fell_back;
+    out.detected_language       = c.codes[chosen];
+    std::vector<int32_t> forced = c.rest[chosen];
+    forced.push_back(c.asr_text_id);
+    return forced;
+}
+
 // Host-side pack [n_mels, T_mel] mel into batched chunks
 // [mel_per_chunk, n_mels, 1, n_chunks]. Chunks shorter than
 // mel_per_chunk are zero-padded.
@@ -654,6 +766,13 @@ transcribe_status run(transcribe_session *          session,
             return st;
         }
         lang_prefix_ptr = &lang_prefix_ids;
+    }
+    LanguageChoice choice;
+    if (const transcribe_status st = prepare_language_choice(cm->tok, params, choice); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (choice.active) {
+        lang_prefix_ptr = &choice.common;
     }
 
     transcribe::debug::init();
@@ -988,9 +1107,21 @@ transcribe_status run(transcribe_session *          session,
         return best;
     };
 
+    // A restricted language pick forces its tokens first; they are prompt,
+    // not output (as with a hint), so they stay out of generated_ids.
+    std::vector<int32_t> forced;
+    if (choice.active) {
+        forced = choose_language(choice, logits.data(), n_samples, *cc);
+    }
+    size_t               forced_pos = 0;
     std::vector<int32_t> generated_ids;
-    int32_t              next_tok = argmax(logits);
-    generated_ids.push_back(next_tok);
+    int32_t              next_tok = 0;
+    if (forced_pos < forced.size()) {
+        next_tok = forced[forced_pos++];
+    } else {
+        next_tok = argmax(logits);
+        generated_ids.push_back(next_tok);
+    }
     t_prefill_logits_us = ggml_time_us() - t_prefill_logits_start;
 
     // Step loop.
@@ -1083,8 +1214,12 @@ transcribe_status run(transcribe_session *          session,
 
         int32_t argmax_tok = 0;
         ggml_backend_tensor_get(sb.out, &argmax_tok, 0, sizeof(int32_t));
-        next_tok = argmax_tok;
-        generated_ids.push_back(next_tok);
+        if (forced_pos < forced.size()) {
+            next_tok = forced[forced_pos++];
+        } else {
+            next_tok = argmax_tok;
+            generated_ids.push_back(next_tok);
+        }
         cur_past += 1;
         cc->kv_cache.n    = cur_past + 1;
         cc->kv_cache.head = cur_past + 1;
@@ -1649,7 +1784,9 @@ transcribe_status run_batch(transcribe_session *          session,
 
     // Batched decode requires the flash-attention step path and dump-free
     // operation. Fall back to the serial loop otherwise (same results).
-    if (!cc->decoder_use_flash || transcribe::debug::enabled() || n == 1) {
+    // A restricted language pick forces per-utterance tokens after the
+    // prefill, which the batched step loop does not do: run those serially.
+    if (!cc->decoder_use_flash || transcribe::debug::enabled() || n == 1 || transcribe::allowed::requested(params)) {
         return run_batch_serial(cc, pcm, n_samples, n, params);
     }
 
