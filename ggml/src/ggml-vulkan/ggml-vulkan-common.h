@@ -19,6 +19,7 @@ extern ggml_backend_buffer_i ggml_backend_vk_buffer_interface;
 
 // instance
 vk_device ggml_vk_get_device(size_t idx);
+void ggml_vk_try_release_device(size_t idx);
 DispatchLoaderDynamic & ggml_vk_default_dispatcher();
 void ggml_vk_instance_init();
 void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx);
