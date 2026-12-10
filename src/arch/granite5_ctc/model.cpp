@@ -366,13 +366,32 @@ transcribe_status run_encoder(Granite5CtcSession *     cc,
 // `dec.ctc_logits.b{b}`. The slice is cut to the utterance's own valid
 // frame count, so a batched dump is shape-comparable with its
 // single-shot counterpart.
-void decode_and_populate(Granite5CtcSession * cc,
-                         Granite5CtcModel *   cm,
-                         const float *        logits,
-                         int                  t_valid,
-                         int                  vocab,
-                         int64_t              clip_ms,
-                         int                  utt_index) {
+// The run's script mask (allowed_languages), or null when nothing is masked.
+// Token text is decoded (byte-level pieces are not the text they stand for).
+const transcribe::allowed::ScriptMask * script_mask_for(Granite5CtcSession *          cc,
+                                                        const Granite5CtcModel *      cm,
+                                                        const transcribe_run_params * params,
+                                                        int                           vocab) {
+    const uint32_t scripts = transcribe::allowed::allowed_scripts(params);
+    if (scripts == 0) {
+        return nullptr;
+    }
+    if (scripts != cc->script_mask_scripts) {
+        const int n = std::min(vocab, cm->tok.n_tokens());
+        cc->script_mask.build(scripts, n, [&](int i) { return cm->tok.decode(&i, 1); });
+        cc->script_mask_scripts = scripts;
+    }
+    return cc->script_mask.active() ? &cc->script_mask : nullptr;
+}
+
+void decode_and_populate(Granite5CtcSession *          cc,
+                         Granite5CtcModel *            cm,
+                         const transcribe_run_params * params,
+                         const float *                 logits,
+                         int                           t_valid,
+                         int                           vocab,
+                         int64_t                       clip_ms,
+                         int                           utt_index) {
     if (transcribe::debug::enabled()) {
         std::string name = "dec.ctc_logits";
         if (utt_index >= 0) {
@@ -384,7 +403,7 @@ void decode_and_populate(Granite5CtcSession * cc,
     }
     const int64_t         t_dec_start = ggml_time_us();
     std::vector<CtcToken> toks;
-    ctc_greedy_collapse(logits, t_valid, vocab, cm->hparams.blank_id, toks);
+    ctc_greedy_collapse(logits, t_valid, vocab, cm->hparams.blank_id, toks, script_mask_for(cc, cm, params, vocab));
     build_result(*cc, cm->tok, cm->hparams, toks, clip_ms);
     cc->t_decode_us = ggml_time_us() - t_dec_start;
 }
@@ -393,7 +412,11 @@ int64_t clip_ms_for(const Granite5CtcHParams & hp, int n_samples) {
     return (hp.fe_sample_rate > 0) ? (static_cast<int64_t>(n_samples) * 1000 / hp.fe_sample_rate) : 0;
 }
 
-transcribe_status encode_and_decode(Granite5CtcSession * cc, Granite5CtcModel * cm, const float * pcm, int n_samples) {
+transcribe_status encode_and_decode(Granite5CtcSession *          cc,
+                                    Granite5CtcModel *            cm,
+                                    const transcribe_run_params * params,
+                                    const float *                 pcm,
+                                    int                           n_samples) {
     const auto & hp = cm->hparams;
 
     const int64_t t_mel_start = ggml_time_us();
@@ -418,14 +441,17 @@ transcribe_status encode_and_decode(Granite5CtcSession * cc, Granite5CtcModel * 
     cc->logits_buf.assign(static_cast<size_t>(t_out) * vocab, 0.0f);
     ggml_backend_tensor_get(eb.ctc_logits, cc->logits_buf.data(), 0, cc->logits_buf.size() * sizeof(float));
 
-    decode_and_populate(cc, cm, cc->logits_buf.data(), t_out, vocab, clip_ms_for(hp, n_samples),
+    decode_and_populate(cc, cm, params, cc->logits_buf.data(), t_out, vocab, clip_ms_for(hp, n_samples),
                         /*utt_index=*/-1);
     return TRANSCRIBE_OK;
 }
 
 }  // namespace
 
-transcribe_status run(transcribe_session * session, const float * pcm, int n_samples, const transcribe_run_params *) {
+transcribe_status run(transcribe_session *          session,
+                      const float *                 pcm,
+                      int                           n_samples,
+                      const transcribe_run_params * params) {
     if (session == nullptr || pcm == nullptr || n_samples <= 0) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -444,7 +470,7 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
     // The model is monolingual English and carries no language
     // conditioning anywhere in the graph, so an explicit `--language`
     // hint and auto both run the identical forward. Nothing to branch on.
-    return encode_and_decode(cc, cm, pcm, n_samples);
+    return encode_and_decode(cc, cm, params, pcm, n_samples);
 }
 
 // Offline batch (transcribe_run_batch). The whole model is the encoder,
@@ -530,7 +556,8 @@ transcribe_status run_batch(transcribe_session *          session,
                 cc, n, cc->logits_buf.data(), utt_elems, cc->t_encode_us, total_mel_us,
                 [&](int b, const float * logits_b) -> transcribe_status {
                     const int t_valid = std::min(eb.real_lens_out[static_cast<size_t>(b)], t_out);
-                    decode_and_populate(cc, cm, logits_b, t_valid, vocab, clip_ms_for(cm->hparams, n_samples[b]),
+                    decode_and_populate(cc, cm, params, logits_b, t_valid, vocab,
+                                        clip_ms_for(cm->hparams, n_samples[b]),
                                         /*utt_index=*/b);
                     return TRANSCRIBE_OK;
                 });

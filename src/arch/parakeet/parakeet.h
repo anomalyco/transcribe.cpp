@@ -9,6 +9,7 @@
 
 #include "../sortformer/sortformer.h"  // embedded diarizer (multitalker bundle)
 #include "decoder.h"
+#include "transcribe-allowed-languages.h"
 #include "transcribe-backend.h"
 #include "transcribe-load-common.h"
 #include "transcribe-mel.h"
@@ -394,6 +395,11 @@ struct ParakeetSession final : public transcribe_session {
     int                   pos_div_d_model    = -1;
     std::vector<float>    enc_host;
     std::vector<TdtToken> raw_tokens;
+
+    // run_params::allowed_languages as a token mask (SCRIPT mode), rebuilt
+    // only when the allowed writing systems change.
+    transcribe::allowed::ScriptMask script_mask;
+    uint32_t                        script_mask_scripts = 0;
 
     // Multitalker bundle scratch: streaming-diarizer AOSC/FIFO state for
     // the embedded sortformer forward (diarize=ON runs only).

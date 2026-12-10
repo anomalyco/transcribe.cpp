@@ -206,7 +206,10 @@ on WER (Stage 7), not tensor tolerances.
   `<en-US>`, `<zh-CN>`) in the raw token stream. A tag can appear anywhere
   in the sequence, not only at the end. They are stripped from the returned
   text by default (offline and streaming); pass `keep_special_tags` / CLI
-  `--raw-tokens` to keep them.
+  `--raw-tokens` to keep them. The tag follows the text it labels, so it
+  cannot steer that text: `allowed_languages` applies as a writing-system
+  mask (`SCRIPT`), not a language pick (see
+  [`docs/allowed-languages.md`](../allowed-languages.md)).
 - **Punctuation & capitalization:** native (PnC).
 - **Timestamps:** token- and word-level.
 - **Streaming:** cache-aware chunked streaming, selectable via

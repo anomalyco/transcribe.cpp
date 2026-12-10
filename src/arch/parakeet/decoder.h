@@ -39,6 +39,10 @@ namespace transcribe {
 class Tokenizer;
 }
 
+namespace transcribe::allowed {
+class ScriptMask;
+}
+
 namespace transcribe::parakeet {
 
 struct ParakeetModel;
@@ -254,26 +258,28 @@ struct DecodeCapture {
 //
 // Returns TRANSCRIBE_OK on success; cannot fail except via invalid args
 // (validated by the family driver before this is called).
-transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
-                                    const float *              enc_out,
-                                    int                        T_enc,
-                                    int                        d_enc,
-                                    int                        n_threads,
-                                    std::vector<TdtToken> &    out_tokens,
-                                    DecodeCapture *            capture = nullptr);
+transcribe_status decode_tdt_greedy(const HostDecoderWeights &  w,
+                                    const float *               enc_out,
+                                    int                         T_enc,
+                                    int                         d_enc,
+                                    int                         n_threads,
+                                    std::vector<TdtToken> &     out_tokens,
+                                    DecodeCapture *             capture = nullptr,
+                                    const allowed::ScriptMask * mask    = nullptr);
 
 // Run RNNT greedy decode end-to-end. Same predictor + joint code as TDT,
 // but the joint emits `vocab+1` logits (no duration extras) and the step
 // rule is "blank → advance one frame, non-blank → emit + stay, capped by
 // tdt_max_symbols". Per-emit duration_frames is fixed at 1. Same I/O
 // contract and TdtToken result type as decode_tdt_greedy.
-transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
-                                     const float *              enc_out,
-                                     int                        T_enc,
-                                     int                        d_enc,
-                                     int                        n_threads,
-                                     std::vector<TdtToken> &    out_tokens,
-                                     DecodeCapture *            capture = nullptr);
+transcribe_status decode_rnnt_greedy(const HostDecoderWeights &  w,
+                                     const float *               enc_out,
+                                     int                         T_enc,
+                                     int                         d_enc,
+                                     int                         n_threads,
+                                     std::vector<TdtToken> &     out_tokens,
+                                     DecodeCapture *             capture = nullptr,
+                                     const allowed::ScriptMask * mask    = nullptr);
 
 // Streaming variant of RNN-T greedy decode. Consumes T_enc_new encoder
 // frames (the chunk just produced) and APPENDS emitted tokens to
@@ -282,17 +288,22 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
 // index of this chunk's first frame (so step_at_emit lands in
 // stream-wide coordinates). state_io must have been reset to a fresh
 // start-of-sequence state at stream_begin (last_token_io = -1).
-transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
-                                               const float *              enc_out,
-                                               int                        T_enc_new,
-                                               int                        d_enc,
-                                               LstmState &                state_io,
-                                               int &                      last_token_io,
-                                               int                        frame_offset,
-                                               int                        n_threads,
-                                               std::vector<TdtToken> &    out_tokens,
-                                               DecodeCapture *            capture = nullptr);
+transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights &  w,
+                                               const float *               enc_out,
+                                               int                         T_enc_new,
+                                               int                         d_enc,
+                                               LstmState &                 state_io,
+                                               int &                       last_token_io,
+                                               int                         frame_offset,
+                                               int                         n_threads,
+                                               std::vector<TdtToken> &     out_tokens,
+                                               DecodeCapture *             capture = nullptr,
+                                               const allowed::ScriptMask * mask    = nullptr);
 
+// mask: when non-null, the token argmax skips the tokens it blocks
+// (run_params::allowed_languages on a SCRIPT model); blank always passes.
+// With every token allowed the decode is unchanged.
+//
 // capture: when non-null, filled (offline) or appended to (streaming) for
 // vocabulary rescoring; see DecodeCapture.
 
@@ -301,12 +312,13 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
 // (standard CTC greedy, cf. NeMo GreedyCTCInfer). step_at_emit is the
 // post-collapse encoder-frame index; duration_frames = 1. Same TdtToken
 // result type as the transducer paths.
-transcribe_status decode_ctc_greedy(const HostDecoderWeights & w,
-                                    const float *              enc_out,
-                                    int                        T_enc,
-                                    int                        d_enc,
-                                    int                        n_threads,
-                                    std::vector<TdtToken> &    out_tokens);
+transcribe_status decode_ctc_greedy(const HostDecoderWeights &  w,
+                                    const float *               enc_out,
+                                    int                         T_enc,
+                                    int                         d_enc,
+                                    int                         n_threads,
+                                    std::vector<TdtToken> &     out_tokens,
+                                    const allowed::ScriptMask * mask = nullptr);
 
 struct VocabularyBias;
 struct VocabularyTree;
@@ -337,7 +349,8 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                                    const TreeOptions &           options,
                                    const VocabularyBias &        bias,
                                    std::vector<TdtToken> &       out_tokens,
-                                   DecodeCapture *               capture = nullptr);
+                                   DecodeCapture *               capture = nullptr,
+                                   const allowed::ScriptMask *   mask    = nullptr);
 
 // Vocabulary rescoring (vocabulary.h) of the tokens a decoder emitted
 // into `capture`. Ordinary spans whose window falls outside the captured

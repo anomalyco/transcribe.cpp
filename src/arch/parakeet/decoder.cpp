@@ -14,6 +14,7 @@
 #include "decoder.h"
 
 #include "parakeet.h"
+#include "transcribe-allowed-languages.h"
 #include "transcribe-batch-util.h"
 #include "transcribe-debug.h"
 #include "transcribe-log.h"
@@ -1027,6 +1028,12 @@ int argmax_range(const float * data, int n) {
     return best_i;
 }
 
+// Token argmax under an optional script mask (allowed_languages). Without a
+// mask, or with nothing blocked, it is argmax_range.
+int argmax_tokens(const float * data, int n, const allowed::ScriptMask * mask) {
+    return mask != nullptr && mask->active() ? mask->argmax(data, n) : argmax_range(data, n);
+}
+
 // Entropy-based confidence over a token-logit slice. Mirrors the
 // reference ParakeetTDT.decode_greedy path:
 //
@@ -1076,13 +1083,14 @@ float token_confidence(const float * token_logits, int n_token_classes, std::vec
 // Greedy decode driver
 // ---------------------------------------------------------------------------
 
-transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
-                                    const float *              enc_out,
-                                    int                        T_enc,
-                                    int                        d_enc,
-                                    int                        n_threads,
-                                    std::vector<TdtToken> &    out_tokens,
-                                    DecodeCapture *            capture) {
+transcribe_status decode_tdt_greedy(const HostDecoderWeights &  w,
+                                    const float *               enc_out,
+                                    int                         T_enc,
+                                    int                         d_enc,
+                                    int                         n_threads,
+                                    std::vector<TdtToken> &     out_tokens,
+                                    DecodeCapture *             capture,
+                                    const allowed::ScriptMask * mask) {
     if (enc_out == nullptr || T_enc <= 0 || d_enc <= 0) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -1195,7 +1203,7 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
         // ----- Argmax (token + duration) -----
         const float * duration_logits = token_logits + n_token_cls;
 
-        const int pred_token = argmax_range(token_logits, n_token_cls);
+        const int pred_token = argmax_tokens(token_logits, n_token_cls, mask);
         const int decision   = argmax_range(duration_logits, n_dur);
         const int duration   = w.tdt_durations[static_cast<size_t>(decision)];
 
@@ -1321,13 +1329,14 @@ transcribe_status decode_tdt_greedy(const HostDecoderWeights & w,
 // duration). Matches the reference dump points (`dec.embed.0`,
 // `dec.lstm.{layer}.{h,c}.0`, `dec.joint.0`) emitted on iter 1.
 
-transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
-                                     const float *              enc_out,
-                                     int                        T_enc,
-                                     int                        d_enc,
-                                     int                        n_threads,
-                                     std::vector<TdtToken> &    out_tokens,
-                                     DecodeCapture *            capture) {
+transcribe_status decode_rnnt_greedy(const HostDecoderWeights &  w,
+                                     const float *               enc_out,
+                                     int                         T_enc,
+                                     int                         d_enc,
+                                     int                         n_threads,
+                                     std::vector<TdtToken> &     out_tokens,
+                                     DecodeCapture *             capture,
+                                     const allowed::ScriptMask * mask) {
     if (enc_out == nullptr || T_enc <= 0 || d_enc <= 0) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -1415,7 +1424,7 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
         const int64_t t2 = ggml_time_us();
         t_pred_us += t1 - t0;
         t_joint_us += t2 - t1;
-        const int pred_token = argmax_range(token_logits, n_token_cls);
+        const int pred_token = argmax_tokens(token_logits, n_token_cls, mask);
 
         if (iter == 1 && transcribe::debug::enabled()) {
             const long long s_h = H;
@@ -1492,16 +1501,17 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights & w,
 // LSTM state (state_io) and previous token (last_token_io). The
 // chunk's encoder frames are decoded in stream-wide coordinates
 // (step_at_emit = frame_offset + local_step). No timing log.
-transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
-                                               const float *              enc_out,
-                                               int                        T_enc_new,
-                                               int                        d_enc,
-                                               LstmState &                state_io,
-                                               int &                      last_token_io,
-                                               int                        frame_offset,
-                                               int                        n_threads,
-                                               std::vector<TdtToken> &    out_tokens,
-                                               DecodeCapture *            capture) {
+transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights &  w,
+                                               const float *               enc_out,
+                                               int                         T_enc_new,
+                                               int                         d_enc,
+                                               LstmState &                 state_io,
+                                               int &                       last_token_io,
+                                               int                         frame_offset,
+                                               int                         n_threads,
+                                               std::vector<TdtToken> &     out_tokens,
+                                               DecodeCapture *             capture,
+                                               const allowed::ScriptMask * mask) {
     if (enc_out == nullptr || T_enc_new <= 0 || d_enc <= 0) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -1603,7 +1613,7 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
         if (token_logits == nullptr) {
             return TRANSCRIBE_ERR_BACKEND;
         }
-        const int pred_token = argmax_range(token_logits, n_token_cls);
+        const int pred_token = argmax_tokens(token_logits, n_token_cls, mask);
 
         const bool is_blank = (pred_token == blank_id);
         if (is_blank) {
@@ -1654,12 +1664,13 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
 // Per-frame: logits[t] = W @ enc[t] + b -> log_softmax -> argmax.
 // Collapse: drop adjacent duplicates ("aaab" -> "ab"), then drop blanks
 // (standard CTC greedy, cf. NeMo GreedyCTCInfer).
-transcribe_status decode_ctc_greedy(const HostDecoderWeights & w,
-                                    const float *              enc_out,
-                                    int                        T_enc,
-                                    int                        d_enc,
-                                    int                        n_threads,
-                                    std::vector<TdtToken> &    out_tokens) {
+transcribe_status decode_ctc_greedy(const HostDecoderWeights &  w,
+                                    const float *               enc_out,
+                                    int                         T_enc,
+                                    int                         d_enc,
+                                    int                         n_threads,
+                                    std::vector<TdtToken> &     out_tokens,
+                                    const allowed::ScriptMask * mask) {
     if (enc_out == nullptr || T_enc <= 0 || d_enc <= 0) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -1750,7 +1761,7 @@ transcribe_status decode_ctc_greedy(const HostDecoderWeights & w,
     int prev_label = -1;
     for (int t = 0; t < T_enc; ++t) {
         const float * row   = logits_all.data() + static_cast<size_t>(t) * static_cast<size_t>(n_classes);
-        const int     label = argmax_range(row, n_classes);
+        const int     label = argmax_tokens(row, n_classes, mask);
         if (label == prev_label) {
             continue;  // run-length collapse
         }
@@ -2503,7 +2514,8 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                                    const TreeOptions &           options,
                                    const VocabularyBias &        bias,
                                    std::vector<TdtToken> &       out_tokens,
-                                   DecodeCapture *               capture) {
+                                   DecodeCapture *               capture,
+                                   const allowed::ScriptMask *   mask) {
     if (enc_out == nullptr || T_enc <= 0 || d_enc <= 0) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -2783,7 +2795,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                 return TRANSCRIBE_ERR_BACKEND;
             }
             const float * col        = logits.data();
-            const int     pred_token = argmax_range(col, n_token_cls);
+            const int     pred_token = argmax_tokens(col, n_token_cls, mask);
             const double  lse        = log_sum_exp(col, n_token_cls);
             const float   best_logit = col[pred_token];
 
@@ -3083,7 +3095,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                         }
                     }
                 } else {
-                    const int gtok = argmax_range(col, n_token_cls);
+                    const int gtok = argmax_tokens(col, n_token_cls, mask);
                     if (gtok != blank_id) {
                         const auto kind = (gtok >= 0 && gtok < static_cast<int>(tree.piece_kind.size())) ?
                                               tree.piece_kind[static_cast<size_t>(gtok)] :

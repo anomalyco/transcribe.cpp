@@ -29,6 +29,10 @@ namespace transcribe {
 class Tokenizer;
 }
 
+namespace transcribe::allowed {
+class ScriptMask;
+}
+
 struct transcribe_session;
 
 namespace transcribe::granite5_ctc {
@@ -42,7 +46,14 @@ struct CtcToken {
 
 // Greedy argmax + CTC collapse over [vocab, T] logits in row-major
 // [T, vocab] host order (i.e. ggml ne = [vocab, T] read contiguously).
-void ctc_greedy_collapse(const float * logits, int t_len, int vocab, int blank_id, std::vector<CtcToken> & out_tokens);
+// mask, when non-null, keeps the argmax off the tokens it blocks
+// (run_params::allowed_languages); the blank always passes.
+void ctc_greedy_collapse(const float *                           logits,
+                         int                                     t_len,
+                         int                                     vocab,
+                         int                                     blank_id,
+                         std::vector<CtcToken> &                 out_tokens,
+                         const transcribe::allowed::ScriptMask * mask = nullptr);
 
 // Milliseconds per encoder frame. Every subsampling block halves the
 // rate on top of the frontend's hop and frame stacking:

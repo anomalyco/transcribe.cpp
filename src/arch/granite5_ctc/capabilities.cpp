@@ -30,7 +30,10 @@ void apply_family_invariants(transcribe_model & model) {
     // English-only ASR. No translation, no language identification, no
     // diarizer, and the frontend is non-causal (centered STFT plus a
     // per-utterance log-mel floor), so no streaming either.
-    caps.supports_translate = false;
+    caps.supports_translate     = false;
+    // No language input: allowed_languages masks output tokens in other
+    // writing systems.
+    caps.allowed_languages_mode = TRANSCRIBE_ALLOWED_LANGUAGES_SCRIPT;
 
     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_CANCELLATION, true);
 }

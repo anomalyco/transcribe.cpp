@@ -28,6 +28,11 @@ void apply_family_invariants(transcribe_model & model) {
     // TOKEN is the finest the family can honestly produce.
     caps.max_timestamp_kind = TRANSCRIBE_TIMESTAMPS_TOKEN;
 
+    // No language decision to restrict (prompt-conditioned variants keep
+    // their prompt on auto): allowed_languages masks output tokens in other
+    // writing systems.
+    caps.allowed_languages_mode = TRANSCRIBE_ALLOWED_LANGUAGES_SCRIPT;
+
     // Abort callback honored at the top of each run.
     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_CANCELLATION, true);
 }

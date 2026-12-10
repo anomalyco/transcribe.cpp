@@ -2,6 +2,7 @@
 
 #include "decoder.h"
 
+#include "transcribe-allowed-languages.h"
 #include "transcribe-log.h"
 #include "transcribe-session.h"
 #include "transcribe-tokenizer.h"
@@ -66,7 +67,12 @@ void collapse_whitespace(std::string & s) {
 
 }  // namespace
 
-void ctc_greedy_collapse(const float * logits, int t_len, int vocab, int blank_id, std::vector<CtcToken> & out_tokens) {
+void ctc_greedy_collapse(const float *                           logits,
+                         int                                     t_len,
+                         int                                     vocab,
+                         int                                     blank_id,
+                         std::vector<CtcToken> &                 out_tokens,
+                         const transcribe::allowed::ScriptMask * mask) {
     out_tokens.clear();
     if (logits == nullptr || t_len <= 0 || vocab <= 0) {
         return;
@@ -77,7 +83,7 @@ void ctc_greedy_collapse(const float * logits, int t_len, int vocab, int blank_i
     int prev = -1;
     for (int t = 0; t < t_len; ++t) {
         const float * row   = logits + static_cast<size_t>(t) * static_cast<size_t>(vocab);
-        const int     label = argmax_row(row, vocab);
+        const int     label = mask != nullptr && mask->active() ? mask->argmax(row, vocab) : argmax_row(row, vocab);
         if (label == prev) {
             continue;
         }

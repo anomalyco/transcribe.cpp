@@ -14,6 +14,7 @@
 
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "transcribe-allowed-languages.h"
 #include "transcribe-backend.h"
 #include "transcribe-load-common.h"
 #include "transcribe-mel.h"
@@ -66,6 +67,11 @@ struct Granite5CtcSession final : public transcribe_session {
     // Host scratch, reused across runs.
     std::vector<float> feats_buf;   // [T_enc, input_dim] stacked frontend output
     std::vector<float> logits_buf;  // [T_out, vocab] CTC logits
+
+    // run_params::allowed_languages as a token mask, rebuilt only when the
+    // allowed writing systems change.
+    transcribe::allowed::ScriptMask script_mask;
+    uint32_t                        script_mask_scripts = 0;
 
     Granite5CtcSession() = default;
     ~Granite5CtcSession() override;

@@ -1081,6 +1081,26 @@ static double parakeet_ms_per_enc_frame(const ParakeetHParams & hp) {
 // activation for ONE utterance; utt_index >= 0 tags the per-utterance
 // dump (-1 for single-shot). Writes the session result slot (tokens /
 // words / segments / full_text / result_kind / has_result).
+// The run's script mask (allowed_languages), or null when nothing is masked.
+static const transcribe::allowed::ScriptMask * script_mask_for(ParakeetSession *             pc,
+                                                               const ParakeetModel *         pm,
+                                                               const transcribe_run_params * params) {
+    const uint32_t scripts = transcribe::allowed::allowed_scripts(params);
+    if (scripts == 0) {
+        if (transcribe::allowed::requested(params)) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                    "parakeet: allowed_languages has a code with no known writing system; not masking");
+        }
+        return nullptr;
+    }
+    if (scripts != pc->script_mask_scripts) {
+        const int n = std::min(pm->host_decoder.n_vocab, pm->tok.n_tokens());
+        pc->script_mask.build(scripts, n, [&](int i) { return std::string_view(pm->tok.token(i)); });
+        pc->script_mask_scripts = scripts;
+    }
+    return pc->script_mask.active() ? &pc->script_mask : nullptr;
+}
+
 static transcribe_status decode_and_populate(ParakeetSession *             pc,
                                              ParakeetModel *               pm,
                                              const transcribe_run_params * params,
@@ -1124,18 +1144,21 @@ static transcribe_status decode_and_populate(ParakeetSession *             pc,
     DecodeCapture   capture;
     DecodeCapture * capture_out = vocabulary.active() && !tree_mode ? &capture : nullptr;
 
+    const transcribe::allowed::ScriptMask * mask = script_mask_for(pc, pm, params);
+
     pc->raw_tokens.clear();
     const int64_t t_dec_start = ggml_time_us();
     {
         transcribe_status st = TRANSCRIBE_OK;
         switch (pm->host_decoder.head_kind) {
             case HostHeadKind::TDT:
-                st = decode_tdt_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens, capture_out);
+                st = decode_tdt_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens, capture_out,
+                                       mask);
                 break;
             case HostHeadKind::RNNT:
                 if (tree_mode) {
                     st = decode_rnnt_tree(pm->host_decoder, pm->tok, enc, T_enc, d_enc, pc->n_threads, tree_options,
-                                          vocabulary, pc->raw_tokens);
+                                          vocabulary, pc->raw_tokens, nullptr, mask);
                     if (st == TRANSCRIBE_OK) {
                         // Exact spellings need no acoustic score, so they
                         // apply even when the tree pruned the term's shadow.
@@ -1143,11 +1166,11 @@ static transcribe_status decode_and_populate(ParakeetSession *             pc,
                     }
                 } else {
                     st = decode_rnnt_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens,
-                                            capture_out);
+                                            capture_out, mask);
                 }
                 break;
             case HostHeadKind::CTC:
-                st = decode_ctc_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens);
+                st = decode_ctc_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens, mask);
                 break;
         }
         if (st != TRANSCRIBE_OK) {
@@ -3098,7 +3121,7 @@ transcribe_status emit_streaming_chunk(ParakeetSession * pc,
     if (const transcribe_status st = decode_rnnt_greedy_streaming(
             pm->host_decoder, pc->enc_host.data(), T_q_new, d_enc, pc->stream_dec_state.lstm_state,
             pc->stream_dec_state.prev_token_id, static_cast<int>(pc->stream_dec_state.frame_offset), pc->n_threads,
-            pc->raw_tokens, stream_capture_sink(pc, pm));
+            pc->raw_tokens, stream_capture_sink(pc, pm), script_mask_for(pc, pm, &pc->stream_run_params));
         st != TRANSCRIBE_OK) {
         return st;
     }
@@ -3594,7 +3617,7 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
     if (const transcribe_status st = decode_rnnt_greedy_streaming(
             pm->host_decoder, enc_chunk, T_to_decode, d_enc, pc->stream_dec_state.lstm_state,
             pc->stream_dec_state.prev_token_id, static_cast<int>(pc->stream_dec_state.frame_offset), pc->n_threads,
-            pc->raw_tokens, stream_capture_sink(pc, pm));
+            pc->raw_tokens, stream_capture_sink(pc, pm), script_mask_for(pc, pm, &pc->stream_run_params));
         st != TRANSCRIBE_OK) {
         return st;
     }
