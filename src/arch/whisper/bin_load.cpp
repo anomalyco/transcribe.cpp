@@ -484,6 +484,8 @@ void apply_caps_and_languages(WhisperModel & m, const transcribe::bin_loader::Wh
     // Publish to the capability surface so transcribe_get_model_capabilities()
     // ->languages/->n_languages matches the GGUF path.
     m.set_languages(m.lang_codes);
+    m.caps.allowed_languages_mode =
+        m.lang_token_ids.empty() ? TRANSCRIBE_ALLOWED_LANGUAGES_NONE : TRANSCRIBE_ALLOWED_LANGUAGES_PICK;
 }
 
 // Build the Tokenizer via the raw-bytes loader (the .bin vocab is
