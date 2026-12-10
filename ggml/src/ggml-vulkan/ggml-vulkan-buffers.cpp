@@ -308,12 +308,16 @@ void * ggml_vk_host_malloc(size_t size) {
             {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
              vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
     } catch (vk::SystemError&) {
+        dev0.reset();
+        ggml_vk_try_release_device(0);
         return nullptr;
     }
 
     if (!(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
         fprintf(stderr, "WARNING: failed to allocate %.2f MB of pinned memory\n", size / 1024.0 / 1024.0);
         ggml_vk_destroy_buffer(buf);
+        dev0.reset();
+        ggml_vk_try_release_device(0);
         return nullptr;
     }
 
@@ -345,8 +349,11 @@ void ggml_vk_host_free(void * ptr) {
         vk_instance.host_allocations.erase(vk_instance.host_allocations.begin() + index);
     }
 
-    for (auto & view : entry.views) {
-        ggml_vk_destroy_buffer(view);
+    for (size_t i = 0; i < GGML_VK_MAX_DEVICES; i++) {
+        if (entry.views[i]) {
+            ggml_vk_destroy_buffer(entry.views[i]);
+            ggml_vk_try_release_device(i);
+        }
     }
     if (vk_instance.multi_device) {
         portable_aligned_free(entry.base);

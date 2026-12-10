@@ -192,6 +192,26 @@ transcribe_apply_warnings(transcribe_backend_init_unit)
 add_test(NAME transcribe_backend_init_unit
     COMMAND transcribe_backend_init_unit)
 
+if(TRANSCRIBE_VULKAN)
+    add_executable(transcribe_vulkan_idle_release_unit
+        vulkan_idle_release_unit.cpp)
+
+    target_link_libraries(transcribe_vulkan_idle_release_unit PRIVATE transcribe ggml)
+
+    target_include_directories(transcribe_vulkan_idle_release_unit PRIVATE
+        ${CMAKE_SOURCE_DIR}/src)
+
+    target_compile_definitions(transcribe_vulkan_idle_release_unit PRIVATE
+        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\"")
+
+    transcribe_apply_warnings(transcribe_vulkan_idle_release_unit)
+
+    add_test(NAME transcribe_vulkan_idle_release_unit
+        COMMAND transcribe_vulkan_idle_release_unit)
+    set_tests_properties(transcribe_vulkan_idle_release_unit PROPERTIES
+        SKIP_RETURN_CODE 77)
+endif()
+
 # -----------------------------------------------------------------------------
 # Parakeet chunked_limited_with_rc attention mask unit test
 # -----------------------------------------------------------------------------

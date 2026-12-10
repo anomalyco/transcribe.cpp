@@ -320,7 +320,7 @@ typedef std::weak_ptr<vk_buffer_struct> vk_buffer_ref;
 
 struct ggml_backend_vk_buffer_type_context {
     std::string name;
-    vk_device device;
+    size_t idx = 0;
 };
 
 struct vk_command_buffer {
@@ -1056,8 +1056,6 @@ struct vk_device_struct {
     vk::Fence fence;
     vk_buffer sync_staging;
 
-    ggml_backend_buffer_type buffer_type;
-
     bool disable_fusion;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
@@ -1133,6 +1131,7 @@ struct vk_semaphore {
 };
 
 struct vk_event {
+    vk_device device;
     std::vector<vk::Event> events_free; // Events available for reuse
     std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
     vk::Event event;
@@ -1420,6 +1419,13 @@ struct vk_instance_t {
     std::vector<bool>   device_supports_membudget;
     std::vector<bool>   device_host_buffer_import;
     vk_device devices[GGML_VK_MAX_DEVICES];
+    std::mutex devices_mutex;
+    ggml_backend_buffer_type buffer_types[GGML_VK_MAX_DEVICES] = {};
+    ggml_backend_vk_buffer_type_context buffer_type_ctxs[GGML_VK_MAX_DEVICES];
+    bool buffer_types_initialized[GGML_VK_MAX_DEVICES] = {};
+    size_t min_storage_buffer_offset_alignment[GGML_VK_MAX_DEVICES] = {};
+    size_t suballocation_block_sizes[GGML_VK_MAX_DEVICES] = {};
+    size_t host_min_memory_map_alignment = 0;
 
     std::vector<vk_host_allocation> host_allocations;
     std::shared_mutex               host_allocations_mutex;
