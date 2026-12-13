@@ -788,6 +788,44 @@ bool TextProcessor::is_special(int32_t id) const {
            (token_type_[id] == kTokenTypeControl || token_type_[id] == kTokenTypeUnknown);
 }
 
+bool TextProcessor::contains_special(const std::string & text, std::string * matched, int32_t * matched_id) const {
+    if (added_nodes_.empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < text.size(); ++i) {
+        int32_t node      = 0;
+        int32_t match_id  = -1;
+        size_t  match_end = 0;
+        for (size_t k = i; k < text.size(); ++k) {
+            int32_t next = -1;
+            for (const auto & e : added_nodes_[node].next) {
+                if (e.first == static_cast<uint8_t>(text[k])) {
+                    next = e.second;
+                    break;
+                }
+            }
+            if (next < 0) {
+                break;
+            }
+            node = next;
+            if (added_nodes_[node].id >= 0 && is_special(added_nodes_[node].id)) {
+                match_id  = added_nodes_[node].id;
+                match_end = k + 1;
+            }
+        }
+        if (match_id >= 0) {
+            if (matched != nullptr) {
+                *matched = text.substr(i, match_end - i);
+            }
+            if (matched_id != nullptr) {
+                *matched_id = match_id;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 const std::string & TextProcessor::token(int32_t id) const {
     static const std::string empty;
     return id >= 0 && static_cast<size_t>(id) < tokens_.size() ? tokens_[id] : empty;

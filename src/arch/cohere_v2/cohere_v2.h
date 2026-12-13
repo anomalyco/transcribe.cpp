@@ -95,6 +95,11 @@ struct CohereV2Model final : public transcribe_model {
     // set at load (weights_are_quantized in model.cpp).
     bool quantized_weights = false;
 
+    // Index of "<|startofcontext|>" inside hparams.prompt_prefix_ids, or -1
+    // when the prompt template has no context slot. Vocabulary terms are
+    // encoded and inserted immediately after this position.
+    int context_slot_idx = -1;
+
     std::optional<transcribe::MelFrontend> mel;
 
     CohereV2Model() = default;

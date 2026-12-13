@@ -21,6 +21,7 @@ void apply_family_invariants(transcribe_model & model) {
     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_CANCELLATION, true);
     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_LONG_FORM, true);
     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_TRANSCRIPT_STYLE, true);
+    transcribe::set_feature(&model, TRANSCRIBE_FEATURE_VOCABULARY, true);
 }
 
 }  // namespace transcribe::cohere_v2

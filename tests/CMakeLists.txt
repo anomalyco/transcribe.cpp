@@ -740,6 +740,20 @@ if(TRANSCRIBE_UV)
     add_test(NAME transcribe_loader_smoke COMMAND transcribe_loader_smoke)
     set_tests_properties(transcribe_loader_smoke PROPERTIES
         SKIP_RETURN_CODE 77)
+
+    add_executable(transcribe_cohere_v2_vocabulary_unit
+        cohere_v2_vocabulary_unit.cpp)
+
+    target_link_libraries(transcribe_cohere_v2_vocabulary_unit PRIVATE transcribe)
+
+    target_compile_definitions(transcribe_cohere_v2_vocabulary_unit PRIVATE
+        "TRANSCRIBE_TEST_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures\"")
+
+    transcribe_apply_warnings(transcribe_cohere_v2_vocabulary_unit)
+
+    add_dependencies(transcribe_cohere_v2_vocabulary_unit fixtures)
+
+    add_test(NAME transcribe_cohere_v2_vocabulary_unit COMMAND transcribe_cohere_v2_vocabulary_unit)
 endif()
 
 # -----------------------------------------------------------------------------

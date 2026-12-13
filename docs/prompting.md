@@ -21,6 +21,7 @@ Probe `transcribe_model_supports()` for the matching feature bit.
 | Fun-ASR-Nano | yes | | | |
 | MOSS-Transcribe-Diarize | yes | | | |
 | Parakeet (TDT and RNN-T heads) | yes | | | |
+| Cohere Transcribe 2 | yes | | | |
 
 Per-model formats and restrictions are in each model doc's **Prompting:**
 note under [`models/`](models/).

@@ -27,6 +27,7 @@
 #include "transcribe-log.h"
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
+#include "transcribe-prompting.h"
 #include "weights.h"
 
 #include <algorithm>
@@ -382,6 +383,14 @@ transcribe_status load_header(Loader &                             loader,
                 m->text.n_tokens(), m->hparams.vocab_size);
         return TRANSCRIBE_ERR_GGUF;
     }
+    m->context_slot_idx = -1;
+    for (size_t i = 0; i < m->hparams.prompt_prefix_ids.size(); ++i) {
+        if (m->text.token(m->hparams.prompt_prefix_ids[i]) == "<|startofcontext|>") {
+            m->context_slot_idx = static_cast<int>(i);
+            break;
+        }
+    }
+    transcribe::set_feature(m.get(), TRANSCRIBE_FEATURE_VOCABULARY, m->context_slot_idx >= 0);
     // Input contract (docs/input-limits.md, bucket 1 "chunked"): long audio is
     // cut by the reference energy chunker, so there is no input bound
     // (caps.max_audio_ms = 0) and the LimitsBasis stays zero (no context cap
@@ -523,8 +532,6 @@ transcribe_status make_run_config(CohereV2Session *             s,
                                   RunConfig &                   rc) {
     const HParams & hp = m->hparams;
 
-    // Prompt: prefix + style + language (P apply_transcription_request).
-    rc.prompt = hp.prompt_prefix_ids;
     std::string style;
     switch (params != nullptr ? params->transcript_style : TRANSCRIBE_TRANSCRIPT_STYLE_DEFAULT) {
         case TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM:
@@ -548,13 +555,12 @@ transcribe_status make_run_config(CohereV2Session *             s,
                 style.c_str());
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    rc.prompt.push_back(style_id);
+    int32_t lang_id = -1;
     if (params == nullptr || params->language == nullptr || params->language[0] == '\0') {
         rc.language = "auto";
-        rc.prompt.push_back(hp.prompt_auto_language_id);
+        lang_id     = hp.prompt_auto_language_id;
     } else {
-        rc.language     = params->language;
-        int32_t lang_id = -1;
+        rc.language = params->language;
         for (size_t i = 0; i < hp.prompt_languages.size(); ++i) {
             if (hp.prompt_languages[i] == rc.language) {
                 lang_id = hp.prompt_language_ids[i];
@@ -564,14 +570,7 @@ transcribe_status make_run_config(CohereV2Session *             s,
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: unsupported language \"%s\"", kTag, rc.language.c_str());
             return TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE;
         }
-        rc.prompt.push_back(lang_id);
     }
-
-    // AUTO resolves to the finest supported kind (WORD).
-    const transcribe_timestamp_kind req = params != nullptr ? params->timestamps : TRANSCRIBE_TIMESTAMPS_AUTO;
-    rc.ts_kind =
-        (req == TRANSCRIBE_TIMESTAMPS_AUTO || req == TRANSCRIBE_TIMESTAMPS_TOKEN) ? TRANSCRIBE_TIMESTAMPS_WORD : req;
-    rc.dump = resolve_dump_level();
 
     // Sequence cap: generation_config.max_length (prompt included); the
     // session n_ctx knob may only lower it.
@@ -579,6 +578,96 @@ transcribe_status make_run_config(CohereV2Session *             s,
     if (s->n_ctx > 0 && s->n_ctx < rc.cap) {
         rc.cap = s->n_ctx;
     }
+    const size_t base_prompt_len = hp.prompt_prefix_ids.size() + 2;
+    if (rc.cap < static_cast<int>(base_prompt_len) + 1) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: n_ctx %d leaves no room for the %zu-token prompt", kTag, rc.cap,
+                base_prompt_len);
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+
+    // Optional custom vocabulary inserted right after <|startofcontext|>,
+    // formatted comma-separated in caller priority order and bounded so the
+    // transcript keeps comfortable decoder headroom.
+    std::vector<int32_t> ctx_ids;
+    if (m->context_slot_idx >= 0) {
+        std::vector<std::string> vocab_terms;
+        for (const std::string & raw : transcribe::prompting::terms(params)) {
+            std::string t = transcribe::prompting::strip(raw);
+            if (t.empty()) {
+                continue;
+            }
+            std::string matched;
+            int32_t     matched_id = -1;
+            if (m->text.contains_special(t, &matched, &matched_id)) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                        "vocabulary contains the control token \"%s\" (id %d); control tokens are "
+                        "not accepted in prompting text",
+                        matched.c_str(), matched_id);
+                return TRANSCRIBE_ERR_INVALID_ARG;
+            }
+            vocab_terms.push_back(std::move(t));
+        }
+        if (!vocab_terms.empty()) {
+            constexpr int kMaxVocabTokens = 80;
+            constexpr int kMinGenReserve  = 64;
+            const int     avail           = rc.cap - static_cast<int>(base_prompt_len);
+            const int     reserve         = std::min(kMinGenReserve, std::max(1, avail / 2));
+            const size_t  budget   = static_cast<size_t>(std::min(kMaxVocabTokens, std::max(0, avail - reserve)));
+            auto          encode_k = [&](size_t k) -> std::vector<int32_t> {
+                if (k == 0) {
+                    return {};
+                }
+                std::string joined;
+                for (size_t i = 0; i < k; ++i) {
+                    if (i != 0) {
+                        joined += ", ";
+                    }
+                    joined += vocab_terms[i];
+                }
+                return m->text.encode(joined);
+            };
+            size_t kept = vocab_terms.size();
+            ctx_ids     = encode_k(kept);
+            if (ctx_ids.size() > budget) {
+                size_t lo = 0;
+                size_t hi = kept;
+                while (hi - lo > 1) {
+                    const size_t mid = lo + (hi - lo) / 2;
+                    if (encode_k(mid).size() <= budget) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                kept    = lo;
+                ctx_ids = encode_k(kept);
+                log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                        "%s: dropped %zu of %zu vocabulary terms (prompt budget: %zu tokens)", kTag,
+                        vocab_terms.size() - kept, vocab_terms.size(), budget);
+            }
+        }
+    }
+
+    // Prompt: prefix (with optional vocabulary after <|startofcontext|>) + style + language.
+    rc.prompt.clear();
+    rc.prompt.reserve(base_prompt_len + ctx_ids.size());
+    if (!ctx_ids.empty() && m->context_slot_idx >= 0) {
+        const size_t split = static_cast<size_t>(m->context_slot_idx) + 1;
+        rc.prompt.insert(rc.prompt.end(), hp.prompt_prefix_ids.begin(), hp.prompt_prefix_ids.begin() + split);
+        rc.prompt.insert(rc.prompt.end(), ctx_ids.begin(), ctx_ids.end());
+        rc.prompt.insert(rc.prompt.end(), hp.prompt_prefix_ids.begin() + split, hp.prompt_prefix_ids.end());
+    } else {
+        rc.prompt = hp.prompt_prefix_ids;
+    }
+    rc.prompt.push_back(style_id);
+    rc.prompt.push_back(lang_id);
+
+    // AUTO resolves to the finest supported kind (WORD).
+    const transcribe_timestamp_kind req = params != nullptr ? params->timestamps : TRANSCRIBE_TIMESTAMPS_AUTO;
+    rc.ts_kind =
+        (req == TRANSCRIBE_TIMESTAMPS_AUTO || req == TRANSCRIBE_TIMESTAMPS_TOKEN) ? TRANSCRIBE_TIMESTAMPS_WORD : req;
+    rc.dump = resolve_dump_level();
+
     if (rc.cap < static_cast<int>(rc.prompt.size()) + 1) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: n_ctx %d leaves no room for the %zu-token prompt", kTag, rc.cap,
                 rc.prompt.size());
