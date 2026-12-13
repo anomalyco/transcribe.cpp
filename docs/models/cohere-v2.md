@@ -153,10 +153,11 @@ Both variants support:
 - **Batching**. `run_batch` runs the encoder and heads per utterance and
   batches the decoder over utterances. On CPU its output is byte-identical
   to serial runs.
+- **Vocabulary (`TRANSCRIBE_FEATURE_VOCABULARY`)**. Custom terms (`--vocabulary`, `--vocabulary-file`, or `RunOptions::vocabulary`) are formatted comma-separated and inserted after `<|startofcontext|>` up to an 80-token budget (dropping trailing terms with a `WARN`).
 - **Cancellation**.
 
 Not supported: streaming, translation, speaker diarization, reporting the
-detected language, PNC/ITN toggles, and context or initial prompts. The
+detected language, PNC/ITN toggles, and free-form context prompts (`--prompt`). The
 vocabulary has `<|nopnc|>`, `<|itn|>`, diarization and timestamp tokens, but
 the upstream reference never uses them, so the port does not expose them. A
 non-default PNC/ITN request logs a `WARN` and proceeds, and a context prompt

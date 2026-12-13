@@ -71,6 +71,13 @@ class TextProcessor {
 
     bool is_special(int32_t id) const;
 
+    // True when `text` contains a literal of any special (control / unknown)
+    // added token that encode() would emit directly. Optionally writes the
+    // matched token string and id.
+    bool contains_special(const std::string & text,
+                          std::string *       matched    = nullptr,
+                          int32_t *           matched_id = nullptr) const;
+
     int n_tokens() const { return static_cast<int>(tokens_.size()); }
 
     const std::string & token(int32_t id) const;
