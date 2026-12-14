@@ -322,7 +322,8 @@ Implementation: `src/arch/cohere_v2/` (forward map:
   activations, manual f32 attention, f32 convs, RMSNorm with the GGUF f32 eps,
   BatchNorm as torch's eval scale/shift, host RoPE tables in torch's f32
   formula, CTC/boundary heads and the CTC log-softmax in f32, F32 KV under
-  kv_type AUTO. Memory is ~2x the BF16 file (nano ~1.7 GB of weights, 2B ~8 GB):
+  kv_type AUTO on unquantized CPU runs (GPU backends and quantized presets
+  resolve AUTO to F16 KV, matching the other families). Memory is ~2x the BF16 file (nano ~1.7 GB of weights, 2B ~8 GB):
   a perf-loop item.
 - Metal: ggml's mul_mm stages F32 operands in half tiles, so batched matmuls
   are f16-rounded inside the kernel on Metal (tensor drift ~10^3 x CPU in late
