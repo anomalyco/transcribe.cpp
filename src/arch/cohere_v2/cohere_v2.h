@@ -38,6 +38,12 @@ namespace transcribe::cohere_v2 {
 
 void apply_family_invariants(transcribe_model & model);
 
+// Resolves the decoder KV cache storage type for a cohere_v2 run: explicit F16
+// and F32 requests always win; AUTO keeps F32 on host backends running
+// unquantized weights (the CPU reference-dtype parity regime) and uses F16 on
+// GPU backends and quantized presets.
+ggml_type resolve_kv_type(transcribe::BackendKind primary_kind, bool quantized_weights, transcribe_kv_type requested);
+
 // Debug dump level (TRANSCRIBE_COHERE_V2_DUMP_LEVEL, default full when
 // TRANSCRIBE_DUMP_DIR is set). Mirrors the reference dumper's --tensors.
 enum class DumpLevel { None = 0, Decoder = 1, Light = 2, Full = 3 };

@@ -88,6 +88,19 @@ CohereV2Session::~CohereV2Session() {
     caches.clear();  // frees the KV buffers before the base frees sched / compute_ctx
 }
 
+ggml_type resolve_kv_type(transcribe::BackendKind primary_kind, bool quantized_weights, transcribe_kv_type requested) {
+    if (requested == TRANSCRIBE_KV_TYPE_F16) {
+        return GGML_TYPE_F16;
+    }
+    if (requested == TRANSCRIBE_KV_TYPE_F32) {
+        return GGML_TYPE_F32;
+    }
+    using transcribe::BackendKind;
+    const bool host_backend =
+        primary_kind == BackendKind::Cpu || primary_kind == BackendKind::Accel || primary_kind == BackendKind::Unknown;
+    return (host_backend && !quantized_weights) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+}
+
 namespace {
 
 constexpr const char * kTag = "cohere_v2";
@@ -584,7 +597,7 @@ transcribe_status make_run_config(CohereV2Session *             s,
                 rc.prompt.size());
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    rc.kv_type = (s->kv_type == TRANSCRIBE_KV_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    rc.kv_type = resolve_kv_type(m->plan.primary_kind, m->quantized_weights, s->kv_type);
     return TRANSCRIBE_OK;
 }
 
