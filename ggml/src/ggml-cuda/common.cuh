@@ -1451,7 +1451,10 @@ struct ggml_backend_cuda_context {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
-            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
+            const char * tf32_override = getenv("NVIDIA_TF32_OVERRIDE");
+            const cublasMath_t math_mode = tf32_override != nullptr && atoi(tf32_override) == 0 ?
+                CUBLAS_DEFAULT_MATH : CUBLAS_TF32_TENSOR_OP_MATH;
+            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], math_mode));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
 #if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
             if (cublas_workspace_sizes[device] == 0) {

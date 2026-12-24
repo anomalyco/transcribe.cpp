@@ -1,0 +1,38 @@
+{
+  "schema": "transcribe-catalog-v1",
+  "variant": "omni-ears-fast",
+  "family": "omni_ears_fast",
+  "display_name": "Omni-Ears Fast",
+  "params": 598290000,
+  "license": {
+    "spdx": "other",
+    "display": "Anomaly",
+    "name": "anomaly"
+  },
+  "upstream_repo": "anomalyco/omni-ears-fast",
+  "upstream_commit": "0000000",
+  "published_repo": null,
+  "languages": [
+    "en",
+    "zh",
+    "de",
+    "fr",
+    "es",
+    "ja",
+    "ko"
+  ],
+  "long_form_strategy": "sliding-window-kv",
+  "max_audio_s": null,
+  "capabilities": {
+    "transcribe": { "supported": true, "verified": false },
+    "translate": { "supported": false },
+    "lang_detect": { "supported": false },
+    "timestamps": { "supported": true, "verified": false, "granularities": ["token"] },
+    "streaming": { "supported": true, "verified": true },
+    "diarize": { "supported": false },
+    "batching": { "supported": false }
+  },
+  "downloads": [],
+  "accuracy_benchmarks": [],
+  "speed_benchmarks": []
+}

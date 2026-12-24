@@ -19,6 +19,10 @@ namespace parakeet {
 extern const Arch arch;
 }
 
+namespace omni_ears_fast {
+extern const Arch arch;
+}
+
 namespace cohere {
 extern const Arch arch;
 }
@@ -121,7 +125,8 @@ const Arch * find_arch(const char * name) {
     }
 
     static const Arch * const k_archs[] = {
-        &parakeet::arch,     &cohere::arch,
+        &parakeet::arch,
+        &omni_ears_fast::arch,     &cohere::arch,
         &canary::arch,       &qwen3_asr::arch,
         &voxtral::arch,      &voxtral_realtime::arch,
         &canary_qwen::arch,  &whisper::arch,

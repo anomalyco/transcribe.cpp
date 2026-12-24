@@ -59,7 +59,7 @@ Bucket classify_tensor(const std::string & name, int64_t ne0) {
     // Whisper use the llama.cpp-style dec.token_embd.weight. head.bias
     // stays in Norm (it's a 1D per-logit offset after the matmul; loader
     // requires F32).
-    if (name == "dec.embed.token.weight" || name == "dec.token_embd.weight") {
+    if (name == "dec.embed.token.weight" || name == "dec.token_embd.weight" || name == "tdt.pred_emb.weight") {
         return Bucket::Embed;
     }
 
@@ -216,6 +216,15 @@ Bucket classify_tensor(const std::string & name, int64_t ne0) {
     // loader's GET_F32 requires F32 and the table is too small to quantize.
     if (name == "dec.time_embed.inv_freq") {
         return Bucket::Norm;
+    }
+    if (name == "sub.norm.weight" || name == "down80.pair.norm.weight" || name == "down80.norm.weight" ||
+        name == "final_norm.weight" || name == "lifter.norm.weight" || name == "ctc_40ms_fuse.1.weight" ||
+        name == "tdt_40ms_norm.weight" || name == "self_cond_scale") {
+        return Bucket::Norm;
+    }
+    if (name == "sub.conv1.weight" || name == "sub.dw2.weight" || name == "sub.pw2.weight" ||
+        name == "down80.conv.weight" || ends_with(name, ".conv_dw.weight")) {
+        return Bucket::Conv;
     }
     // Conformer-block 1×1 pointwise convs. Matches
     // "enc.blocks.<N>.conv.pointwise{1,2}.weight" and granite_nar's

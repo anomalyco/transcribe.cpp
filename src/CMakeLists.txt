@@ -166,6 +166,13 @@ add_library(transcribe
     arch/medasr/capabilities.cpp
     arch/medasr/weights.cpp
     arch/medasr/encoder.cpp
+    arch/omni_ears_fast/model.cpp
+    arch/omni_ears_fast/capabilities.cpp
+    arch/omni_ears_fast/weights.cpp
+    arch/omni_ears_fast/frontend.cpp
+    arch/omni_ears_fast/encoder.cpp
+    arch/omni_ears_fast/decoder.cpp
+    arch/omni_ears_fast/rescorer.cpp
     # Vendored miniz (src/third_party/miniz, see its UPSTREAM file): the
     # deflate compressor behind Whisper's compression-ratio heuristic. Compiled
     # into libtranscribe itself so the static/shared artifact is self-contained
