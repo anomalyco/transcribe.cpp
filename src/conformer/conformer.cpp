@@ -52,12 +52,12 @@ ggml_tensor * feed_forward(ggml_context * ctx,
                            ggml_tensor *  lin2_b) {
     ggml_tensor * y = ggml_mul_mat(ctx, lin1_w, x);
     if (lin1_b != nullptr) {
-        y = ggml_add(ctx, y, lin1_b);
+        y = ggml_add_inplace(ctx, y, lin1_b);
     }
-    y = ggml_silu(ctx, y);
+    y = ggml_silu_inplace(ctx, y);
     y = ggml_mul_mat(ctx, lin2_w, y);
     if (lin2_b != nullptr) {
-        y = ggml_add(ctx, y, lin2_b);
+        y = ggml_add_inplace(ctx, y, lin2_b);
     }
     return y;
 }
@@ -74,8 +74,8 @@ ggml_tensor * macaron_ff_residual(ggml_context * ctx,
                                   ggml_tensor *  lin2_b) {
     ggml_tensor * y = layer_norm(ctx, x, norm_w, norm_b);
     y               = feed_forward(ctx, y, lin1_w, lin1_b, lin2_w, lin2_b);
-    y               = ggml_scale(ctx, y, 0.5f);
-    return ggml_add(ctx, x, y);
+    y               = ggml_scale_inplace(ctx, y, 0.5f);
+    return ggml_add_inplace(ctx, y, x);
 }
 
 // Shaw / Transformer-XL relative-position skew. Rotates each row of the
@@ -303,7 +303,7 @@ ggml_tensor * fused_batch_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor 
     ggml_tensor * scale_4d = ggml_reshape_4d(ctx, scale_1d, 1, C, 1, 1);
     ggml_tensor * bias_4d  = ggml_reshape_4d(ctx, bias_1d, 1, C, 1, 1);
     ggml_tensor * y        = ggml_mul(ctx, x, scale_4d);
-    y                      = ggml_add(ctx, y, bias_4d);
+    y                      = ggml_add_inplace(ctx, y, bias_4d);
     return y;
 }
 
@@ -385,7 +385,7 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
                 ggml_prec_set_acc(x, GGML_PREC_F32);
             }
             if (b.conv_pw1_b != nullptr) {
-                x = ggml_add(ctx, x, b.conv_pw1_b);
+                x = ggml_add_inplace(ctx, x, b.conv_pw1_b);
             }
         }
 
@@ -523,7 +523,7 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
         x = fused_batch_norm(ctx, x, b.conv_bn_fused_scale, b.conv_bn_fused_bias);
     }
 
-    x = ggml_silu(ctx, x);
+    x = ggml_silu_inplace(ctx, x);
 
     if (direct_pw) {
         // Transpose back: [T, d_model] -> [d_model, T].
@@ -537,7 +537,7 @@ ggml_tensor * conv_module(ggml_context * ctx, ggml_tensor * x, const BlockView &
             ggml_prec_set_acc(x, GGML_PREC_F32);
         }
         if (b.conv_pw2_b != nullptr) {
-            x = ggml_add(ctx, x, b.conv_pw2_b);
+            x = ggml_add_inplace(ctx, x, b.conv_pw2_b);
         }
     } else {
         x = conv_1d_f32(ctx, b.conv_pw2_w, x, /*s=*/1, /*p=*/0, /*d=*/1);
@@ -630,7 +630,7 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
     // (Parakeet); the pos projection (attn_pos_w) never has a bias.
     ggml_tensor * q = ggml_mul_mat(ctx, b.attn_q_w, q_sliced ? x_q : x);
     if (b.attn_q_b != nullptr) {
-        q = ggml_add(ctx, q, b.attn_q_b);
+        q = ggml_add_inplace(ctx, q, b.attn_q_b);
     }
     // KV-cache mode: keys/values arrive pre-projected (bias included).
     ggml_tensor * k = k_full;
@@ -638,11 +638,11 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
     if (!kv_cached) {
         k = ggml_mul_mat(ctx, b.attn_k_w, x);
         if (b.attn_k_b != nullptr) {
-            k = ggml_add(ctx, k, b.attn_k_b);
+            k = ggml_add_inplace(ctx, k, b.attn_k_b);
         }
         v = ggml_mul_mat(ctx, b.attn_v_w, x);
         if (b.attn_v_b != nullptr) {
-            v = ggml_add(ctx, v, b.attn_v_b);
+            v = ggml_add_inplace(ctx, v, b.attn_v_b);
         }
     }
     ggml_tensor * p = pos_proj == nullptr ? ggml_mul_mat(ctx, b.attn_pos_w, pos_emb) : nullptr;
@@ -806,10 +806,18 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
     // All of Q, K, V need [head_dim, T, n_head, B] for the attention. The
     // permute is a zero-cost view (no data copy). flash_attn_ext accesses
     // data via strides, so contiguous materialization (cont) is not
-    // required for q_u/k/v. q_v and p still need cont because they feed
-    // into mul_mat for the position score computation.
+    // required for q_u/k/v, nor for q_v/p feeding row-contiguous mul_mat.
+    const bool split_flash_mask = flash && !is_local && !is_chunked && params.attn_pad_mask == nullptr &&
+                                  (static_cast<int64_t>(pos_len) * T_q * n_head * B > (16LL << 20));
+    const bool prescale_qv = flash && !split_flash_mask && !is_local && !is_chunked && params.attn_pad_mask == nullptr;
+    if (prescale_qv) {
+        // Scale [head_dim, n_head, T_q, B] before mul_mat instead of the [T_kv, T_q, n_head, B] mask.
+        q_v = ggml_scale(ctx, q_v, scale);
+    }
+
     q_u = ggml_permute(ctx, q_u, 0, 2, 1, 3);
-    q_v = ggml_cont(ctx, ggml_permute(ctx, q_v, 0, 2, 1, 3));
+    // mul_mat handles row-contiguous permuted views directly (same as q_u and k below).
+    q_v = ggml_permute(ctx, q_v, 0, 2, 1, 3);
 
     k = ggml_reshape_4d(ctx, k, head_dim, n_head, T_kv, B);
     k = ggml_permute(ctx, k, 0, 2, 1, 3);
@@ -822,7 +830,7 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
     // The precomputed pos_proj is exactly this tensor, memoized.
     if (p != nullptr) {
         p = ggml_reshape_4d(ctx, p, head_dim, n_head, pos_len, 1);
-        p = ggml_cont(ctx, ggml_permute(ctx, p, 0, 2, 1, 3));
+        p = ggml_permute(ctx, p, 0, 2, 1, 3);
     } else {
         p = pos_proj;
     }
@@ -844,8 +852,7 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
     // matmul for each head. Build and narrow those one head at a time so
     // the allocator never needs the [2*T-1, T, H] F32 result at once.
     // Masked/local cases retain the common path below.
-    const bool    split_flash_mask = flash && !is_local && !is_chunked && params.attn_pad_mask == nullptr;
-    ggml_tensor * matrix_bd        = nullptr;
+    ggml_tensor * matrix_bd = nullptr;
     if (split_flash_mask) {
         for (int h = 0; h < n_head; ++h) {
             ggml_tensor * p_h       = ggml_view_4d(ctx, p, head_dim, pos_len, 1, 1, p->nb[1], p->nb[2], p->nb[3],
@@ -912,7 +919,9 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
 
     if (flash) {
         if (!split_flash_mask) {
-            matrix_bd = ggml_scale(ctx, matrix_bd, scale);
+            if (!prescale_qv) {
+                matrix_bd = ggml_scale(ctx, matrix_bd, scale);
+            }
             // Variable-length batch: a padded query whose band (Regular-local
             // band padding, dense chunked mask) reaches no real key has every
             // entry masked, and the F16 cast turns the -1e30 key-pad sentinel
@@ -964,7 +973,7 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
 
         // Add relative position bias; soft_max_ext fuses the scale.
         kq                    = ggml_add(ctx, kq, matrix_bd);
-        ggml_tensor * kq_soft = ggml_soft_max_ext(ctx, kq, /*mask=*/nullptr, scale, /*max_bias=*/0.0f);
+        ggml_tensor * kq_soft = ggml_soft_max_ext_inplace(ctx, kq, /*mask=*/nullptr, scale, /*max_bias=*/0.0f);
 
         // V transposed for the value matmul: [T_q, head_dim, n_head, 1].
         ggml_tensor * v_t = ggml_cont(ctx, ggml_permute(ctx, v, 1, 0, 2, 3));
@@ -982,7 +991,7 @@ ggml_tensor * rel_pos_mhsa(ggml_context *      ctx,
 
     o = ggml_mul_mat(ctx, b.attn_out_w, o);
     if (b.attn_out_b != nullptr) {
-        o = ggml_add(ctx, o, b.attn_out_b);
+        o = ggml_add_inplace(ctx, o, b.attn_out_b);
     }
     return o;
 }
@@ -1112,7 +1121,7 @@ ggml_tensor * build_conformer_block(ggml_context *        ctx,
             attn_out = rel_pos_mhsa(ctx, x_norm, pos_emb, b, params, x_q_new);
         }
 
-        x = ggml_add(ctx, x, attn_out);
+        x = ggml_add_inplace(ctx, attn_out, x);
     }
     notify("after_attn", x);
 
@@ -1120,7 +1129,7 @@ ggml_tensor * build_conformer_block(ggml_context *        ctx,
     {
         ggml_tensor * x_norm   = layer_norm(ctx, x, b.norm_conv_w, b.norm_conv_b);
         ggml_tensor * conv_out = conv_module(ctx, x_norm, b, params);
-        x                      = ggml_add(ctx, x, conv_out);
+        x                      = ggml_add_inplace(ctx, conv_out, x);
     }
     notify("after_conv", x);
 
@@ -1255,7 +1264,7 @@ ggml_tensor * build_pre_encode(ggml_context *        ctx,
     }
     x = add_conv_bias(ctx, x, pe.conv0_b);
     x = name_prefixed(x, name_prefix, "conv0");
-    x = ggml_relu(ctx, x);
+    x = ggml_relu_inplace(ctx, x);
     x = name_prefixed(x, name_prefix, "relu0");
     x = apply_valid_mask(x, valid_masks ? &valid_masks->mask_s1 : nullptr, "pre_encode.valid_mask.s1");
     x = zero_causal_tail(x);
@@ -1283,13 +1292,15 @@ ggml_tensor * build_pre_encode(ggml_context *        ctx,
     // conv3 (pointwise: channels -> channels, k=1 s=1 p=0)
     x = policy.pre_encode_f32_pointwise ?
             conv_2d_f32(ctx, pe.conv3_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
+        policy.direct_conv0_in_pre_encode ?
+            ggml_conv_2d_direct(ctx, pe.conv3_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
             ggml_conv_2d(ctx, pe.conv3_w, x,
                          /*s0=*/1, /*s1=*/1,
                          /*p0=*/0, /*p1=*/0,
                          /*d0=*/1, /*d1=*/1);
     x = add_conv_bias(ctx, x, pe.conv3_b);
     x = name_prefixed(x, name_prefix, "conv3");
-    x = ggml_relu(ctx, x);
+    x = ggml_relu_inplace(ctx, x);
     x = name_prefixed(x, name_prefix, "relu3");
     if (!after_stride) {
         x = apply_valid_mask(x, valid_masks ? &valid_masks->mask_s2 : nullptr, "pre_encode.valid_mask.s2");
@@ -1318,13 +1329,15 @@ ggml_tensor * build_pre_encode(ggml_context *        ctx,
 
     x = policy.pre_encode_f32_pointwise ?
             conv_2d_f32(ctx, pe.conv6_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
+        policy.direct_conv0_in_pre_encode ?
+            ggml_conv_2d_direct(ctx, pe.conv6_w, x, /*s0=*/1, /*s1=*/1, /*p0=*/0, /*p1=*/0, /*d0=*/1, /*d1=*/1) :
             ggml_conv_2d(ctx, pe.conv6_w, x,
                          /*s0=*/1, /*s1=*/1,
                          /*p0=*/0, /*p1=*/0,
                          /*d0=*/1, /*d1=*/1);
     x = add_conv_bias(ctx, x, pe.conv6_b);
     x = name_prefixed(x, name_prefix, "conv6");
-    x = ggml_relu(ctx, x);
+    x = ggml_relu_inplace(ctx, x);
     x = name_prefixed(x, name_prefix, "relu6");
     if (!after_stride) {
         x = apply_valid_mask(x, valid_masks ? &valid_masks->mask_s3 : nullptr, "pre_encode.valid_mask.s3");
@@ -1384,7 +1397,7 @@ ggml_tensor * build_pre_encode(ggml_context *        ctx,
     if (pe.out_b != nullptr) {
         const int64_t d_model = pe.out_b->ne[0];
         ggml_tensor * bias_4d = ggml_reshape_4d(ctx, pe.out_b, d_model, 1, 1, 1);
-        x                     = ggml_add(ctx, x, bias_4d);
+        x                     = ggml_add_inplace(ctx, x, bias_4d);
     }
     x = name_prefixed(x, name_prefix, "out");
 

@@ -643,6 +643,12 @@ static void ggml_backend_metal_event_wait(ggml_backend_t backend, ggml_backend_e
     ggml_metal_event_wait(ctx, ev);
 }
 
+void ggml_backend_metal_optimize_graph(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    GGML_ASSERT(ggml_backend_is_metal(backend));
+    ggml_metal_t ctx = (ggml_metal_t) backend->context;
+    ggml_metal_graph_optimize(ctx, cgraph);
+}
+
 static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(params && params->add_alloc_dep);
 

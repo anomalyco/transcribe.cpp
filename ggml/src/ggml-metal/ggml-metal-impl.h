@@ -535,7 +535,17 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    float    epi_scale;
 } ggml_metal_kargs_mul_mm;
+
+#define GGML_METAL_MUL_MM_EPI_BIAS  1
+#define GGML_METAL_MUL_MM_EPI_SILU  2
+#define GGML_METAL_MUL_MM_EPI_SCALE 4
+#define GGML_METAL_MUL_MM_EPI_RES   8
+
+#define GGML_METAL_BIN_ACT_NONE 0
+#define GGML_METAL_BIN_ACT_RELU 1
+#define GGML_METAL_BIN_ACT_SILU 2
 
 typedef struct {
     int32_t  ne00;
@@ -943,6 +953,7 @@ typedef struct {
     float    m0;
     float    m1;
     int32_t  n_head_log2;
+    float    mask_scale;
 } ggml_metal_kargs_soft_max;
 
 typedef struct {

@@ -61,7 +61,21 @@ extern const Arch arch;
 static_assert(std::is_base_of_v<transcribe_model, ParakeetModel>);
 static_assert(std::is_base_of_v<transcribe_session, ParakeetSession>);
 
+namespace {
+void free_gallocr_nothrow(ggml_gallocr_t & alloc) noexcept {
+    if (alloc == nullptr) {
+        return;
+    }
+    try {
+        ggml_gallocr_free(alloc);
+    } catch (...) {
+    }
+    alloc = nullptr;
+}
+}  // namespace
+
 ParakeetSession::~ParakeetSession() {
+    free_gallocr_nothrow(encoder_alloc);
     // Streaming cache tensors live in their own ggml_context + backend
     // buffer. Free buffer first (may hold a backend ref), then the ctx.
     if (stream_caches.buffer != nullptr) {
@@ -96,10 +110,19 @@ void ParakeetSession::on_scratch_released() noexcept {
     stream_graph.reset();
     buf_graph.reset();
     clear_buf_host_caches();
-    pos_buf_len        = -1;
-    pos_buf_d_model    = -1;
-    pos_buf_zero_index = -1;
-    std::vector<float>{}.swap(pos_buf);
+    // Keep bounded positional-embedding cache (<= 16 MiB) and Metal encoder arena (<= 512 MiB)
+    // across calls so repeated offline dictations avoid per-run MTLBuffer/residency churn.
+    if (pos_buf.size() > 4u * 1024u * 1024u) {
+        pos_buf_len        = -1;
+        pos_buf_d_model    = -1;
+        pos_buf_zero_index = -1;
+        std::vector<float>{}.swap(pos_buf);
+    }
+    if (encoder_alloc != nullptr && ggml_gallocr_get_buffer_size(encoder_alloc, 0) > 512u * 1024u * 1024u) {
+        free_gallocr_nothrow(encoder_alloc);
+        buf_reserved_mel     = 0;
+        encoder_alloc_is_buf = false;
+    }
 }
 
 ParakeetModel::~ParakeetModel() {
@@ -333,14 +356,16 @@ transcribe_status fuse_batch_norm(ParakeetModel & m) {
         b.conv_bn_fused_bias  = ggml_new_tensor_1d(m.bn_fused_ctx, GGML_TYPE_F32, d);
     }
 
-    // Allocate on the CPU backend (always last in the scheduler list).
-    m.bn_fused_buffer = ggml_backend_alloc_ctx_tensors(m.bn_fused_ctx, m.plan.scheduler_list.back());
+    // Allocate on the primary backend so fused BN tensors stay device-resident (no per-run host upload).
+    m.bn_fused_buffer = ggml_backend_alloc_ctx_tensors(m.bn_fused_ctx, m.plan.primary);
     if (m.bn_fused_buffer == nullptr) {
         return TRANSCRIBE_ERR_OOM;
     }
+    ggml_backend_buffer_set_usage(m.bn_fused_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    // Compute fused values from the raw BN tensors.
-    std::vector<float> bn_w(d), bn_b(d), rm(d), rv(d);
+    // Compute fused values from the raw BN tensors, folding the preceding
+    // depthwise conv bias: ((x + dw_b) - rm) * s + bn_b = x * s + (bn_b + (dw_b - rm) * s).
+    std::vector<float> bn_w(d), bn_b(d), rm(d), rv(d), dw_b(d);
     std::vector<float> fused_s(d), fused_b(d);
 
     for (size_t i = 0; i < n_blocks; ++i) {
@@ -349,15 +374,24 @@ transcribe_status fuse_batch_norm(ParakeetModel & m) {
         ggml_backend_tensor_get(b.conv_bn_b, bn_b.data(), 0, tensor_bytes);
         ggml_backend_tensor_get(b.conv_bn_rm, rm.data(), 0, tensor_bytes);
         ggml_backend_tensor_get(b.conv_bn_rv, rv.data(), 0, tensor_bytes);
+        const bool fold_dw_b =
+            (b.conv_dw_b != nullptr && b.conv_dw_b->type == GGML_TYPE_F32 && ggml_nelements(b.conv_dw_b) == d);
+        if (fold_dw_b) {
+            ggml_backend_tensor_get(b.conv_dw_b, dw_b.data(), 0, tensor_bytes);
+        }
 
         for (int64_t c = 0; c < d; ++c) {
-            const float s = bn_w[c] / std::sqrt(rv[c] + kBnEps);
-            fused_s[c]    = s;
-            fused_b[c]    = bn_b[c] - rm[c] * s;
+            const float s  = bn_w[c] / std::sqrt(rv[c] + kBnEps);
+            const float db = fold_dw_b ? dw_b[c] : 0.0f;
+            fused_s[c]     = s;
+            fused_b[c]     = bn_b[c] + (db - rm[c]) * s;
         }
 
         ggml_backend_tensor_set(b.conv_bn_fused_scale, fused_s.data(), 0, tensor_bytes);
         ggml_backend_tensor_set(b.conv_bn_fused_bias, fused_b.data(), 0, tensor_bytes);
+        if (fold_dw_b) {
+            b.conv_dw_b = nullptr;
+        }
     }
 
     return TRANSCRIBE_OK;
@@ -490,14 +524,30 @@ void ensure_pos_emb_buf(ParakeetSession * pc, int pos_len, int d_model, int zero
         }
         pc->pos_div_d_model = d_model;
     }
-    pc->pos_buf.assign(total, 0.0f);
+    pc->pos_buf.resize(total);
     for (int i = 0; i < pos_len; ++i) {
-        const float pos = static_cast<float>(zero_index - i);
-        float *     row = pc->pos_buf.data() + static_cast<size_t>(i) * static_cast<size_t>(d_model);
+        const int rel = zero_index - i;
+        const int mir = zero_index + rel;
+        float *   row = pc->pos_buf.data() + static_cast<size_t>(i) * static_cast<size_t>(d_model);
+        if (rel < 0 && mir >= 0 && mir < i) {
+            const float * src = pc->pos_buf.data() + static_cast<size_t>(mir) * static_cast<size_t>(d_model);
+            for (int k = 0; k < half; ++k) {
+                row[2 * k]     = -src[2 * k];
+                row[2 * k + 1] = src[2 * k + 1];
+            }
+            if (d_model & 1) {
+                row[d_model - 1] = 0.0f;
+            }
+            continue;
+        }
+        const float pos = static_cast<float>(rel);
         for (int k = 0; k < half; ++k) {
             const float div = pc->pos_div_term[static_cast<size_t>(k)];
             row[2 * k]      = std::sin(pos * div);
             row[2 * k + 1]  = std::cos(pos * div);
+        }
+        if (d_model & 1) {
+            row[d_model - 1] = 0.0f;
         }
     }
     pc->pos_buf_len        = pos_len;
@@ -506,15 +556,32 @@ void ensure_pos_emb_buf(ParakeetSession * pc, int pos_len, int d_model, int zero
 }
 
 // True iff `input` stays intact across repeated computes of `graph` on `sched`.
+bool can_use_direct_metal(const ParakeetModel * pm, ggml_cgraph * graph) {
+    if (pm == nullptr || graph == nullptr || pm->plan.primary == nullptr ||
+        pm->plan.primary_kind != transcribe::BackendKind::Metal || transcribe::debug::enabled()) {
+        return false;
+    }
+    const int n_nodes = ggml_graph_n_nodes(graph);
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * node = ggml_graph_node(graph, i);
+        if (!ggml_backend_supports_op(pm->plan.primary, node)) {
+            return false;
+        }
+        for (auto * src : node->src) {
+            if (src != nullptr && src->buffer != nullptr &&
+                !ggml_backend_supports_buft(pm->plan.primary, ggml_backend_buffer_get_type(src->buffer))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // ggml_gallocr frees GGML_TENSOR_FLAG_INPUT tensors once their last consumer
 // finishes, so any single-split graph where no writer node overlaps `input`'s
 // allocated byte range can safely skip re-uploading a constant input tensor.
-bool input_survives_graph(ggml_backend_sched_t sched, ggml_cgraph * graph, const ggml_tensor * input) {
-    if (sched == nullptr || graph == nullptr || input == nullptr || input->buffer == nullptr ||
-        input->data == nullptr) {
-        return false;
-    }
-    if (ggml_backend_sched_get_n_splits(sched) != 1) {
+bool input_survives_graph(bool single_backend, ggml_cgraph * graph, const ggml_tensor * input) {
+    if (!single_backend || graph == nullptr || input == nullptr || input->buffer == nullptr || input->data == nullptr) {
         return false;
     }
     const auto   in_beg  = reinterpret_cast<uintptr_t>(input->data);
@@ -1497,19 +1564,34 @@ transcribe_status run_one_shot_inner(ParakeetSession *             pc,
 
     // ----- Allocate compute tensors via the multi-backend scheduler.
     // Created lazily, persists across calls. -----
-    if (pc->sched == nullptr) {
-        pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
-                                           static_cast<int>(pm->plan.scheduler_list.size()),
-                                           /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
-        if (pc->sched == nullptr) {
-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet run: ggml_backend_sched_new failed");
-            return TRANSCRIBE_ERR_BACKEND;
+    const bool use_direct_metal = can_use_direct_metal(pm, eb.graph);
+    if (use_direct_metal) {
+        if (pc->encoder_alloc == nullptr) {
+            pc->encoder_alloc        = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pm->plan.primary));
+            pc->encoder_alloc_is_buf = false;
         }
-    }
-    ggml_backend_sched_reset(pc->sched);
-    if (!TRANSCRIBE_ALLOC_SCHED_GRAPH_EXTENT(pc->sched, eb.graph, "parakeet", (long long) eb.out->ne[1])) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet run: ggml_backend_sched_alloc_graph failed");
-        return TRANSCRIBE_ERR_OOM;
+        const bool reserved_ok = pc->encoder_alloc != nullptr &&
+                                 (!pc->encoder_alloc_is_buf || ggml_gallocr_reserve(pc->encoder_alloc, eb.graph));
+        if (!reserved_ok || !ggml_gallocr_alloc_graph(pc->encoder_alloc, eb.graph)) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet run: ggml_gallocr_alloc_graph failed");
+            return TRANSCRIBE_ERR_OOM;
+        }
+        pc->encoder_alloc_is_buf = false;
+    } else {
+        if (pc->sched == nullptr) {
+            pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
+                                               static_cast<int>(pm->plan.scheduler_list.size()),
+                                               /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+            if (pc->sched == nullptr) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet run: ggml_backend_sched_new failed");
+                return TRANSCRIBE_ERR_BACKEND;
+            }
+        }
+        ggml_backend_sched_reset(pc->sched);
+        if (!TRANSCRIBE_ALLOC_SCHED_GRAPH_EXTENT(pc->sched, eb.graph, "parakeet", (long long) eb.out->ne[1])) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet run: ggml_backend_sched_alloc_graph failed");
+            return TRANSCRIBE_ERR_OOM;
+        }
     }
 
     // Upload the mel; the row-major [num_mels, n_frames] buffer is
@@ -1660,11 +1742,15 @@ transcribe_status run_one_shot_inner(ParakeetSession *             pc,
     }
 
     // Set n_threads on the CPU/BLAS backends (GPU backends ignore it).
-    transcribe::configure_sched_n_threads(pc->sched, pc->n_threads);
+    if (!use_direct_metal) {
+        transcribe::configure_sched_n_threads(pc->sched, pc->n_threads);
+    }
 
     // ----- Compute -----
-    const int64_t t_enc_start = ggml_time_us();
-    if (const ggml_status gs = ggml_backend_sched_graph_compute(pc->sched, eb.graph); gs != GGML_STATUS_SUCCESS) {
+    const int64_t     t_enc_start = ggml_time_us();
+    const ggml_status gs          = use_direct_metal ? ggml_backend_graph_compute(pm->plan.primary, eb.graph) :
+                                                       ggml_backend_sched_graph_compute(pc->sched, eb.graph);
+    if (gs != GGML_STATUS_SUCCESS) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet run: ggml_backend_sched_graph_compute failed (%d)",
                 static_cast<int>(gs));
         return TRANSCRIBE_ERR_BACKEND;
@@ -3299,13 +3385,15 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
 
     // ----- Reuse or rebuild steady-state encoder graph -----
     auto &     bg          = pc->buf_graph;
-    const bool reuse_graph = !dump_on && bg.ready && pc->compute_ctx != nullptr && pc->sched != nullptr &&
+    const bool reuse_alloc = bg.direct_metal ? (pc->encoder_alloc != nullptr) : (pc->sched != nullptr);
+    const bool reuse_graph = !dump_on && bg.ready && pc->compute_ctx != nullptr && reuse_alloc &&
                              bg.mel_n_frames == mel_n_frames && bg.effective_T == effective_T &&
                              bg.left_frames == pc->buf_left_frames && bg.chunk_frames == pc->buf_chunk_frames &&
                              bg.right_frames == pc->buf_right_frames && bg.kv_type == static_cast<int>(resolved_kv);
 
     EncoderBuild eb{};
-    pc->encoder_out = nullptr;
+    bool         use_direct_metal = false;
+    pc->encoder_out               = nullptr;
     if (reuse_graph) {
         eb.graph             = bg.graph;
         eb.mel_in            = bg.mel_in;
@@ -3314,6 +3402,7 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
         eb.chunked_mask_in   = bg.chunked_mask_in;
         eb.prompt_one_hot_in = bg.prompt_one_hot_in;
         eb.out               = bg.out;
+        use_direct_metal     = bg.direct_metal;
     } else {
         bg.reset();
         if (pc->compute_ctx != nullptr) {
@@ -3343,20 +3432,67 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
             return TRANSCRIBE_ERR_GGUF;
         }
 
-        if (pc->sched == nullptr) {
-            pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
-                                               static_cast<int>(pm->plan.scheduler_list.size()),
-                                               /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
-            if (pc->sched == nullptr) {
-                return TRANSCRIBE_ERR_BACKEND;
+        use_direct_metal = !dump_on && can_use_direct_metal(pm, eb.graph);
+        if (use_direct_metal) {
+            if (pc->encoder_alloc == nullptr) {
+                pc->encoder_alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pm->plan.primary));
             }
-        }
-        ggml_backend_sched_reset(pc->sched);
-        if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(pc->sched, eb.graph, "parakeet")) {
-            return TRANSCRIBE_ERR_OOM;
+            if (pc->encoder_alloc == nullptr) {
+                return TRANSCRIBE_ERR_OOM;
+            }
+            // Pre-reserve the steady-state [left | chunk | right] (+ EOS right-context pad) window
+            // once so the ramp-up chunks reuse one MTLBuffer instead of reallocating per chunk.
+            const int max_T   = pc->buf_left_frames + pc->buf_chunk_frames + 2 * pc->buf_right_frames;
+            const int max_mel = max_T * hp.enc_subsampling_factor + std::max(1, hp.enc_subsampling_factor);
+            if (max_T > effective_T && max_T <= 512 && max_mel > mel_n_frames && max_mel > pc->buf_reserved_mel) {
+                ggml_init_params rparams{};
+                rparams.mem_size   = 4 * 1024 * 1024;
+                rparams.mem_buffer = nullptr;
+                rparams.no_alloc   = true;
+                if (ggml_context * rctx = ggml_init(rparams); rctx != nullptr) {
+                    BufferedStreamMaskOverride rmask = buf_mask;
+                    rmask.valid_frames               = max_T;
+                    EncoderBuild reb = build_encoder_graph(rctx, pm->weights, pm->hparams, max_mel, resolved_kv,
+                                                           pm->backend.c_str(), &rmask);
+                    if (reb.graph != nullptr && can_use_direct_metal(pm, reb.graph)) {
+                        load_common::metal_optimize_graph(pm->plan.primary, reb.graph);
+                        (void) ggml_gallocr_reserve(pc->encoder_alloc, reb.graph);
+                    }
+                    ggml_free(rctx);
+                }
+                pc->buf_reserved_mel = max_mel;
+            }
+            // Only pay the ~0.5 ms graph-reorder pass on the steady-state window that gets
+            // reused across subsequent chunks; ramp-up chunks execute once.
+            const int steady_T = pc->buf_left_frames + pc->buf_chunk_frames + pc->buf_right_frames;
+            if (!is_last_chunk && effective_T >= steady_T) {
+                load_common::metal_optimize_graph(pm->plan.primary, eb.graph);
+            }
+            // Reserve computes exact, tight offsets for this graph's node order while reusing
+            // the existing MTLBuffer whenever it already fits.
+            if (!ggml_gallocr_reserve(pc->encoder_alloc, eb.graph) ||
+                !ggml_gallocr_alloc_graph(pc->encoder_alloc, eb.graph)) {
+                return TRANSCRIBE_ERR_OOM;
+            }
+            pc->encoder_alloc_is_buf = true;
+        } else {
+            if (pc->sched == nullptr) {
+                pc->sched = ggml_backend_sched_new(pm->plan.scheduler_list.data(), nullptr,
+                                                   static_cast<int>(pm->plan.scheduler_list.size()),
+                                                   /*graph_size=*/8192, /*parallel=*/false, /*op_offload=*/true);
+                if (pc->sched == nullptr) {
+                    return TRANSCRIBE_ERR_BACKEND;
+                }
+            }
+            ggml_backend_sched_reset(pc->sched);
+            if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(pc->sched, eb.graph, "parakeet")) {
+                return TRANSCRIBE_ERR_OOM;
+            }
         }
 
         if (!dump_on) {
+            const bool single_backend =
+                use_direct_metal || (pc->sched != nullptr && ggml_backend_sched_get_n_splits(pc->sched) == 1);
             bg.graph                   = eb.graph;
             bg.mel_in                  = eb.mel_in;
             bg.pos_emb_in              = eb.pos_emb_in;
@@ -3371,10 +3507,11 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
             bg.right_frames            = pc->buf_right_frames;
             bg.kv_type                 = static_cast<int>(resolved_kv);
             bg.uploaded_prompt_id      = -1;
-            bg.pos_emb_survives        = input_survives_graph(pc->sched, eb.graph, eb.pos_emb_in);
-            bg.conv_pad_mask_survives  = input_survives_graph(pc->sched, eb.graph, eb.conv_pad_mask_in);
-            bg.chunked_mask_survives   = input_survives_graph(pc->sched, eb.graph, eb.chunked_mask_in);
-            bg.prompt_one_hot_survives = input_survives_graph(pc->sched, eb.graph, eb.prompt_one_hot_in);
+            bg.pos_emb_survives        = input_survives_graph(single_backend, eb.graph, eb.pos_emb_in);
+            bg.conv_pad_mask_survives  = input_survives_graph(single_backend, eb.graph, eb.conv_pad_mask_in);
+            bg.chunked_mask_survives   = input_survives_graph(single_backend, eb.graph, eb.chunked_mask_in);
+            bg.prompt_one_hot_survives = input_survives_graph(single_backend, eb.graph, eb.prompt_one_hot_in);
+            bg.direct_metal            = use_direct_metal;
             bg.ready                   = true;
         }
     }
@@ -3472,12 +3609,16 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
     }
 
     // ----- Threading -----
-    transcribe::configure_sched_n_threads(pc->sched, pc->n_threads);
+    if (!use_direct_metal) {
+        transcribe::configure_sched_n_threads(pc->sched, pc->n_threads);
+    }
 
     // ----- Compute -----
-    const int64_t t_enc_start = ggml_time_us();
-    if (const ggml_status gs = ggml_backend_sched_graph_compute(pc->sched, eb.graph); gs != GGML_STATUS_SUCCESS) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet buffered: sched_graph_compute failed (%d)", static_cast<int>(gs));
+    const int64_t     t_enc_start = ggml_time_us();
+    const ggml_status gs          = use_direct_metal ? ggml_backend_graph_compute(pm->plan.primary, eb.graph) :
+                                                       ggml_backend_sched_graph_compute(pc->sched, eb.graph);
+    if (gs != GGML_STATUS_SUCCESS) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "parakeet buffered: graph_compute failed (%d)", static_cast<int>(gs));
         return TRANSCRIBE_ERR_BACKEND;
     }
     pc->t_encode_us += ggml_time_us() - t_enc_start;

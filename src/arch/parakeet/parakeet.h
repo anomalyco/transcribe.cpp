@@ -351,6 +351,7 @@ struct ParakeetBufferedGraph {
     bool    conv_pad_mask_survives  = false;
     bool    chunked_mask_survives   = false;
     bool    prompt_one_hot_survives = false;
+    bool    direct_metal            = false;
     bool    ready                   = false;
 
     void reset() noexcept {
@@ -372,6 +373,7 @@ struct ParakeetBufferedGraph {
         conv_pad_mask_survives  = false;
         chunked_mask_survives   = false;
         prompt_one_hot_survives = false;
+        direct_metal            = false;
         ready                   = false;
     }
 };
@@ -382,7 +384,10 @@ struct ParakeetBufferedGraph {
 struct ParakeetSession final : public transcribe_session {
     // Encoder forward output, borrowed into compute_ctx; invalidated when
     // compute_ctx is reset next run().
-    ggml_tensor * encoder_out = nullptr;
+    ggml_tensor *  encoder_out          = nullptr;
+    ggml_gallocr_t encoder_alloc        = nullptr;  // persistent single-device Metal encoder arena
+    int            buf_reserved_mel     = 0;        // largest buffered-stream mel window pre-reserved
+    bool           encoder_alloc_is_buf = false;    // true when last reserved for a buffered-stream graph
 
     // Per-context scratch reused across runs.
     std::vector<float>    mel_buf;

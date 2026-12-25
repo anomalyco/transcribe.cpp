@@ -1,10 +1,23 @@
 #include "common.h"
 
-// OP: 0 - add, 1 - sub, 2 - mul, 3 - div
-constant short FC_bin_op [[function_constant(FC_BIN + 0)]];
-constant short FC_bin_f  [[function_constant(FC_BIN + 1)]];
-constant bool  FC_bin_rb [[function_constant(FC_BIN + 2)]];
-constant bool  FC_bin_cb [[function_constant(FC_BIN + 3)]];
+// OP: 0 - add, 1 - sub, 2 - mul, 3 - div, 4 - mul+add (src0 * o1[0] + o1[1])
+// ACT: 0 - none, 1 - relu, 2 - silu
+constant short FC_bin_op  [[function_constant(FC_BIN + 0)]];
+constant short FC_bin_f   [[function_constant(FC_BIN + 1)]];
+constant bool  FC_bin_rb  [[function_constant(FC_BIN + 2)]];
+constant bool  FC_bin_cb  [[function_constant(FC_BIN + 3)]];
+constant short FC_bin_act [[function_constant(FC_BIN + 4)]];
+
+template <typename T>
+inline T ggml_metal_bin_apply_act(T v) {
+    if (FC_bin_act == GGML_METAL_BIN_ACT_RELU) {
+        return fmax(v, (T) 0);
+    }
+    if (FC_bin_act == GGML_METAL_BIN_ACT_SILU) {
+        return v / ((T) 1 + exp(-v));
+    }
+    return v;
+}
 
 template <typename T0, typename T1, typename T>
 kernel void kernel_bin_fuse_impl(
@@ -37,7 +50,7 @@ kernel void kernel_bin_fuse_impl(
             device const T1 * src1_row = (device const T1 *) (src1 + args.o1[0]);
 
             if (FC_OP == 0) {
-                dst_row[i0] = src0_row[i0] + src1_row[i1];
+                dst_row[i0] = ggml_metal_bin_apply_act(src0_row[i0] + src1_row[i1]);
             }
 
             if (FC_OP == 1) {
@@ -78,7 +91,11 @@ kernel void kernel_bin_fuse_impl(
                 }
             }
 
-            dst_row[i0] = res;
+            if (FC_OP == 4) {
+                res = res * ((device const T1 *) (src1 + args.o1[0]))[i1] + ((device const T1 *) (src1 + args.o1[1]))[i1];
+            }
+
+            dst_row[i0] = ggml_metal_bin_apply_act(res);
         }
     } else {
         const int i03 = tgpig.z;
@@ -103,7 +120,7 @@ kernel void kernel_bin_fuse_impl(
                 const int i10 = FC_CB ? i0%args.ne10 : i0;
 
                 if (FC_OP == 0) {
-                    dst_ptr[i0] = src0_ptr[i0] + src1_ptr[i10];
+                    dst_ptr[i0] = ggml_metal_bin_apply_act(src0_ptr[i0] + src1_ptr[i10]);
                 }
 
                 if (FC_OP == 1) {
@@ -153,7 +170,11 @@ kernel void kernel_bin_fuse_impl(
                     }
                 }
 
-                dst_ptr[i0] = res;
+                if (FC_OP == 4) {
+                    res = res * src1_ptr[0][i10] + src1_ptr[1][i10];
+                }
+
+                dst_ptr[i0] = ggml_metal_bin_apply_act(res);
             }
         }
     }

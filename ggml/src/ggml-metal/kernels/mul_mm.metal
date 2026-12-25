@@ -7,7 +7,11 @@ constant short   FC_mul_mm_ne12         [[function_constant(FC_MUL_MM + 2)]];
 constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
+constant bool    FC_mul_mm_epi_bias     [[function_constant(FC_MUL_MM + 6)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
+constant bool    FC_mul_mm_epi_silu     [[function_constant(FC_MUL_MM + 8)]];
+constant bool    FC_mul_mm_epi_scale    [[function_constant(FC_MUL_MM + 9)]];
+constant bool    FC_mul_mm_epi_res      [[function_constant(FC_MUL_MM + 10)]];
 
 // each block_q contains 16*nl weights
 
@@ -16,11 +20,13 @@ template<
     typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &),
     typename T0, typename T1>
 kernel void kernel_mul_mm(
-        constant ggml_metal_kargs_mul_mm & args,
-        device const char * src0,
-        device const char * src1,
-        device       char * dst,
-        threadgroup  char * shmem [[threadgroup(0)]],
+        constant ggml_metal_kargs_mul_mm & args [[buffer(0)]],
+        device const char  * src0 [[buffer(1)]],
+        device const char  * src1 [[buffer(2)]],
+        device       char  * dst  [[buffer(3)]],
+        device const float * bias [[buffer(4), function_constant(FC_mul_mm_epi_bias)]],
+        device const float * res  [[buffer(5), function_constant(FC_mul_mm_epi_res)]],
+        threadgroup  char  * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
@@ -189,7 +195,8 @@ kernel void kernel_mul_mm(
         }
     }
 
-    if (!FC_mul_mm_bc_out || (r0 + NR0 <= args.ne0 && r1 + NR1 <= args.ne1)) {
+    const bool has_epi = FC_mul_mm_epi_bias || FC_mul_mm_epi_silu || FC_mul_mm_epi_scale || FC_mul_mm_epi_res;
+    if (!has_epi && (!FC_mul_mm_bc_out || (r0 + NR0 <= args.ne0 && r1 + NR1 <= args.ne1))) {
         // if no bounds checks on the output are needed, we can directly write to device memory
         device float * C = (device float *) dst +
             (r0 + 32*(sgitg &  1)) + \
@@ -199,10 +206,11 @@ kernel void kernel_mul_mm(
             simdgroup_store(mc[i], C + 8*(i%4) + (uint64_t) 8*args.ne0*(i/4), args.ne0, 0, false);
         }
     } else {
-        // block is smaller than 64x32, we should avoid writing data outside of the matrix
+        // stage the 64x32 tile through threadgroup memory for bounds-checked or fused-epilogue stores
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
+        threadgroup float * sc       = (threadgroup float *) shmem;
+        threadgroup float * temp_str = sc + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
 
         for (short i = 0; i < 8; i++) {
             simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
@@ -210,7 +218,40 @@ kernel void kernel_mul_mm(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (sgitg == 0) {
+        if (has_epi) {
+            constexpr int NTH = N_SIMDWIDTH * N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
+            const uint64_t batch_off = (uint64_t) im * args.ne1 * args.ne0;
+            device float * dst_f = (device float *) dst;
+            if ((nr0 & 3) == 0 && (args.ne0 & 3) == 0) {
+                const int nr0_4 = nr0 >> 2;
+                const int tot4  = nr0_4 * nr1;
+                for (int idx = tiitg; idx < tot4; idx += NTH) {
+                    const int i4 = idx % nr0_4;
+                    const int j  = idx / nr0_4;
+                    const int m  = i4 << 2;
+                    const uint64_t doff = batch_off + (uint64_t) (r1 + j) * args.ne0 + (r0 + m);
+                    float4 v = *(threadgroup const float4 *) (sc + j * NR0 + m);
+                    if (FC_mul_mm_epi_bias)  { v += *(device const float4 *) (bias + r0 + m); }
+                    if (FC_mul_mm_epi_silu)  { v = v / (1.0f + exp(-v)); }
+                    if (FC_mul_mm_epi_scale) { v *= args.epi_scale; }
+                    if (FC_mul_mm_epi_res)   { v += *(device const float4 *) (res + doff); }
+                    *(device float4 *) (dst_f + doff) = v;
+                }
+            } else {
+                const int tot = nr0 * nr1;
+                for (int idx = tiitg; idx < tot; idx += NTH) {
+                    const int m = idx % nr0;
+                    const int j = idx / nr0;
+                    const uint64_t doff = batch_off + (uint64_t) (r1 + j) * args.ne0 + (r0 + m);
+                    float v = sc[j * NR0 + m];
+                    if (FC_mul_mm_epi_bias)  { v += bias[r0 + m]; }
+                    if (FC_mul_mm_epi_silu)  { v = v / (1.0f + exp(-v)); }
+                    if (FC_mul_mm_epi_scale) { v *= args.epi_scale; }
+                    if (FC_mul_mm_epi_res)   { v += res[doff]; }
+                    dst_f[doff] = v;
+                }
+            }
+        } else if (sgitg == 0) {
             for (int j = tiitg; j < nr1; j += NR1) {
                 device float  * D  = (device float  *) dst + r0 + (uint64_t) (r1 + j)*args.ne0 + (uint64_t) im*args.ne1*args.ne0;
                 device float4 * D4 = (device float4 *) D;

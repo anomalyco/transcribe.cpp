@@ -629,14 +629,23 @@ EncoderBuild build_encoder_graph(ggml_context *                     ctx,
         }
 
         conf::BlockParams bparams{};
-        bparams.d_model     = hp.enc_d_model;
-        bparams.n_head      = hp.enc_n_heads;
-        bparams.conv_kernel = hp.enc_conv_kernel;
-        bparams.kv_type     = kv_type;
+        bparams.d_model             = hp.enc_d_model;
+        bparams.n_head              = hp.enc_n_heads;
+        bparams.conv_kernel         = hp.enc_conv_kernel;
+        bparams.kv_type             = kv_type;
         // Flash attention is the default. TRANSCRIBE_NO_FLASH selects the F32
         // mul_mat + soft_max path used by CPU tensor validation; flash casts
         // the relative-position mask to F16. Parakeet has no attention decoder.
-        bool enc_use_flash = true, dec_use_flash = false;
+        // On Metal for T_enc <= 1024 (~82 s), explicit mul_mat + soft_max_ext
+        // avoids casting the skewed [T, T, H] relative-position mask and K/V to F16.
+        // TRANSCRIBE_FORCE_FLASH / TRANSCRIBE_NO_FLASH still override.
+        const bool is_metal_backend = backend_name != nullptr && (std::strncmp(backend_name, "MTL", 3) == 0 ||
+                                                                  std::strncmp(backend_name, "Metal", 5) == 0);
+        // Keep flash for chunked/buffered-streaming and padded graphs: the manual
+        // soft_max_ext path does not guard all-(-inf) overhang rows (0/0 -> NaN).
+        const bool unmasked_full =
+            !is_chunked && !is_local_hp && !windowed && buf_mask == nullptr && attn_pad_mask_in == nullptr;
+        bool enc_use_flash = !(is_metal_backend && unmasked_full && T_enc <= 1024), dec_use_flash = false;
         transcribe::flash::apply_env_overrides(enc_use_flash, dec_use_flash);
         bparams.use_flash          = enc_use_flash;
         bparams.policy             = policy;
