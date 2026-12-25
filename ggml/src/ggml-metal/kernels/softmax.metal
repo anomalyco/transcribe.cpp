@@ -26,7 +26,7 @@ kernel void kernel_soft_max(
     device const float * psrc2 = src2 != src0 ? (device const float *) (src2)                                                 : nullptr;
     device       float * pdst  =                (device       float *) (dst  + i01*args.nb1  + i02*args.nb2  + i03*args.nb3);
 
-    float slope = 1.0f;
+    float slope = args.mask_scale;
 
     // ALiBi
     if (args.max_bias > 0.0f) {
@@ -132,7 +132,7 @@ kernel void kernel_soft_max_4(
     device const float *  psrc2 = src2 != src0 ? (device const float * ) (src2)                                                 : nullptr;
     device       float4 * pdst4 =                (device       float4 *) (dst  + i01*args.nb1  + i02*args.nb2  + i03*args.nb3);
 
-    float slope = 1.0f;
+    float slope = args.mask_scale;
 
     if (args.max_bias > 0.0f) {
         const int32_t h = i02;

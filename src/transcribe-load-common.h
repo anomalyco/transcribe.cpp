@@ -36,6 +36,7 @@ struct ggml_backend_buffer;
 typedef struct ggml_backend_buffer * ggml_backend_buffer_t;
 struct ggml_backend_device;
 typedef struct ggml_backend_device * ggml_backend_dev_t;
+struct ggml_cgraph;
 struct ggml_context;
 struct ggml_tensor;
 struct gguf_context;
@@ -49,6 +50,11 @@ namespace transcribe::load_common {
 // query is compiled out (non-Metal or GGML_BACKEND_DL builds). Exposed for
 // the gate unit test.
 bool metal_backend_lacks_simdgroup_mm(ggml_backend_t be, ggml_backend_dev_t dev);
+
+// Reorder a Metal graph for concurrent dispatch while keeping fusable groups
+// packed, for callers that allocate with ggml_gallocr directly instead of
+// ggml_backend_sched. No-op on non-Metal backends and GGML_BACKEND_DL builds.
+void metal_optimize_graph(ggml_backend_t be, ggml_cgraph * graph);
 
 // Resolve a BackendPlan from a caller's backend request by walking
 // ggml's device registry.

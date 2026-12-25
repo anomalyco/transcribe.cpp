@@ -35,6 +35,79 @@ kernel void kernel_cpy_t_t(
     }
 }
 
+// Coalesced 32x32 tiled transpose for same-shape F32->F32 CONT where src is contiguous along dim 1
+// (nb01 == 4) and dst is contiguous along dim 0 (nb0 == 4).
+kernel void kernel_cpy_f32_f32_transpose(
+        constant ggml_metal_kargs_cpy & args,
+        device  const char * src0,
+        device        char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]]) {
+    threadgroup float tile[32][33];
+
+    const int32_t ne00 = (int32_t) args.ne00;
+    const int32_t ne01 = (int32_t) args.ne01;
+    const int32_t ne02 = (int32_t) args.ne02;
+    const int32_t i02  = (int32_t) tgpig.z % ne02;
+    const int32_t i03  = (int32_t) tgpig.z / ne02;
+
+    const int32_t r0 = (int32_t) tgpig.x * 32;
+    const int32_t r1 = (int32_t) tgpig.y * 32;
+    const int32_t tx = tpitg.x;
+    const int32_t ty = tpitg.y;
+
+    device const char * sbase = src0 + (uint64_t) i03 * args.nb03 + (uint64_t) i02 * args.nb02;
+    if (r1 + tx < ne01) {
+        const uint64_t col_off = (uint64_t) (r1 + tx) * sizeof(float);
+        FOR_UNROLL (int k = 0; k < 32; k += 8) {
+            if (r0 + ty + k < ne00) {
+                tile[ty + k][tx] = *(device const float *) (sbase + (uint64_t) (r0 + ty + k) * args.nb00 + col_off);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device char * dbase = dst + (uint64_t) i03 * args.nb3 + (uint64_t) i02 * args.nb2;
+    if (r0 + tx < ne00) {
+        const uint64_t col_off = (uint64_t) (r0 + tx) * sizeof(float);
+        FOR_UNROLL (int k = 0; k < 32; k += 8) {
+            if (r1 + ty + k < ne01) {
+                *(device float *) (dbase + (uint64_t) (r1 + ty + k) * args.nb1 + col_off) = tile[tx][ty + k];
+            }
+        }
+    }
+}
+
+// Same-shape row-contiguous F32->F32 copy (avoids per-thread 64-bit integer divisions in kernel_cpy_t_t).
+template<typename T>
+kernel void kernel_cpy_f32_f32_rows_impl(
+        constant ggml_metal_kargs_cpy & args,
+        device  const char * src0,
+        device        char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t i01 = (int32_t) tgpig.x * ntg.y + tpitg.y;
+    if (i01 >= (int32_t) args.ne01) {
+        return;
+    }
+    const int32_t i02 = (int32_t) tgpig.y;
+    const int32_t i03 = (int32_t) tgpig.z;
+    const int32_t n   = (int32_t) args.nk0;
+
+    device const T * s = (device const T *) (src0 + (uint64_t) i03 * args.nb03 + (uint64_t) i02 * args.nb02 + (uint64_t) i01 * args.nb01);
+    device       T * d = (device       T *) (dst  + (uint64_t) i03 * args.nb3  + (uint64_t) i02 * args.nb2  + (uint64_t) i01 * args.nb1);
+
+    for (int32_t i = tpitg.x; i < n; i += ntg.x) {
+        d[i] = s[i];
+    }
+}
+
+typedef decltype(kernel_cpy_f32_f32_rows_impl<float>) kernel_cpy_f32_rows_t;
+template [[host_name("kernel_cpy_f32_f32_rows")]]   kernel kernel_cpy_f32_rows_t kernel_cpy_f32_f32_rows_impl<float>;
+template [[host_name("kernel_cpy_f32_f32_rows_4")]] kernel kernel_cpy_f32_rows_t kernel_cpy_f32_f32_rows_impl<float4>;
+
 typedef decltype(kernel_cpy_t_t<float, float>) kernel_cpy_t;
 
 template [[host_name("kernel_cpy_f32_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<float,   float>;

@@ -205,6 +205,22 @@ else()
         list   (APPEND XC_FLAGS -std=${GGML_METAL_STD})
     endif()
 
+    # Enable bfloat16 kernels in default.metallib when the target OS guarantees MSL 3.1+
+    # (macOS 14+, iOS 17+); runtime dispatch still checks props_dev->has_bfloat.
+    set(XC_FLAGS_DEFAULT ${XC_FLAGS})
+    if (GGML_METAL_TARGET_OS STREQUAL "macos")
+        set(_ggml_metal_min "${GGML_METAL_MACOSX_VERSION_MIN}")
+        if (NOT _ggml_metal_min)
+            set(_ggml_metal_min "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        endif()
+        if ((NOT _ggml_metal_min AND METAL_SDK_VERSION VERSION_GREATER_EQUAL 14.0) OR
+            (_ggml_metal_min VERSION_GREATER_EQUAL 14.0))
+            list(APPEND XC_FLAGS_DEFAULT -DGGML_METAL_HAS_BF16)
+        endif()
+    elseif (CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER_EQUAL 17.0)
+        list(APPEND XC_FLAGS_DEFAULT -DGGML_METAL_HAS_BF16)
+    endif()
+
     # Compile each kernel source to .air, then link into default.metallib
     set(AIR_FILES "")
     foreach(src ${METALLIB_KERNEL_SOURCES})
@@ -213,7 +229,7 @@ else()
         list(APPEND AIR_FILES ${AIR})
         add_custom_command(
             OUTPUT ${AIR}
-            COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS} -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${src} -o ${AIR}
+            COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS_DEFAULT} -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${src} -o ${AIR}
             DEPENDS ${src} ${METALLIB_KERNELS_FA_SHARED} kernels/common.h kernels/dequantize.h kernels/quantize.h ${METALLIB_COMMON} ggml-metal-impl.h
             COMMENT "Compiling ${src}"
             VERBATIM
@@ -225,8 +241,10 @@ else()
     # the tensor API kernels go in a separate metallib, loaded only where supported
     if (GGML_METAL_HAS_TENSOR_LIB)
         set(AIR_MM_TENSOR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mul_mm_tensor_tensor.air")
-        # the tensor API needs OS 26+
-        set(XC_FLAGS_TENSOR ${XC_FLAGS} -mtargetos=${GGML_METAL_TARGET_OS}26.0${METAL_TARGET_SIM})
+        # the tensor API needs OS 26+; drop any earlier deployment-target flag to avoid conflicts
+        set(XC_FLAGS_TENSOR ${XC_FLAGS})
+        list(FILTER XC_FLAGS_TENSOR EXCLUDE REGEX "^(-mmacosx-version-min=|-mtargetos=)")
+        list(APPEND XC_FLAGS_TENSOR -mtargetos=${GGML_METAL_TARGET_OS}26.0${METAL_TARGET_SIM})
         add_custom_command(
             OUTPUT ${AIR_MM_TENSOR}
             COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS_TENSOR} -DGGML_METAL_HAS_TENSOR -DGGML_METAL_HAS_BF16 -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels/mul_mm_tensor.metal -o ${AIR_MM_TENSOR}
@@ -244,10 +262,19 @@ else()
             VERBATIM
         )
 
+        set(AIR_CONV_TENSOR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/conv_tensor.air")
+        add_custom_command(
+            OUTPUT ${AIR_CONV_TENSOR}
+            COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS_TENSOR} -DGGML_METAL_HAS_TENSOR -DGGML_METAL_HAS_BF16 -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels/conv.metal -o ${AIR_CONV_TENSOR}
+            DEPENDS kernels/conv.metal kernels/common.h ${METALLIB_COMMON} ggml-metal-impl.h
+            COMMENT "Compiling kernels/conv.metal (tensor API)"
+            VERBATIM
+        )
+
         add_custom_command(
             OUTPUT ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
-            COMMAND xcrun -sdk ${METAL_SDK} metallib ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} -o ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
-            DEPENDS ${AIR_MM_TENSOR} ${AIR_FA_TENSOR}
+            COMMAND xcrun -sdk ${METAL_SDK} metallib ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_CONV_TENSOR} -o ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-tensor.metallib
+            DEPENDS ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_CONV_TENSOR}
             COMMENT "Linking tensor API Metal kernels into ggml-tensor.metallib"
         )
 
@@ -260,7 +287,7 @@ else()
         COMMAND rm -f ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-common.h
         COMMAND rm -f ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ggml-metal-impl.h
         COMMAND rm -rf ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels
-        DEPENDS ${AIR_FILES} ${AIR_MM_TENSOR} ${AIR_FA_TENSOR}
+        DEPENDS ${AIR_FILES} ${AIR_MM_TENSOR} ${AIR_FA_TENSOR} ${AIR_CONV_TENSOR}
         COMMENT "Linking Metal kernels into default.metallib"
     )
 

@@ -54,6 +54,10 @@ GGML_BACKEND_API bool ggml_backend_metal_supports_family(ggml_backend_t backend,
 // capture all command buffers committed the next time `ggml_backend_graph_compute` is called
 GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t backend);
 
+// reorder graph nodes for concurrent dispatch while keeping fusable groups packed;
+// call before ggml_gallocr_alloc_graph when running directly without ggml_backend_sched
+GGML_BACKEND_API void ggml_backend_metal_optimize_graph(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
 
 #ifdef __cplusplus

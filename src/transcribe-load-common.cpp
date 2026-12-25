@@ -75,6 +75,17 @@ bool metal_backend_lacks_simdgroup_mm(ggml_backend_t be, ggml_backend_dev_t dev)
     return false;
 }
 
+void metal_optimize_graph(ggml_backend_t be, ggml_cgraph * graph) {
+#if defined(TRANSCRIBE_HAS_METAL) && !defined(TRANSCRIBE_GGML_BACKEND_DL)
+    if (be != nullptr && graph != nullptr && ggml_backend_is_metal(be)) {
+        ggml_backend_metal_optimize_graph(be, graph);
+    }
+#else
+    (void) be;
+    (void) graph;
+#endif
+}
+
 namespace {
 
 #if defined(TRANSCRIBE_HAS_METAL) && !defined(TRANSCRIBE_GGML_BACKEND_DL) && !TARGET_OS_IPHONE

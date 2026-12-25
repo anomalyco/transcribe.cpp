@@ -11,6 +11,7 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <string.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -31,13 +32,11 @@ static const NSInteger MTLGPUFamilyMetal4_GGML = 5002;
 // MTLLanguageVersion4_0 is not present in older SDKs
 static const NSUInteger MTLLanguageVersion4_0_GGML = 4 << 16;
 
-#if !GGML_METAL_EMBED_LIBRARY
 // Here to assist with NSBundle Path Hack
 @interface GGMLMetalClass : NSObject
 @end
 @implementation GGMLMetalClass
 @end
-#endif
 
 //
 // MTLFunctionConstantValues wrapper
@@ -177,6 +176,12 @@ struct ggml_metal_library {
 
     // kernels from a second metallib, resolved ahead of the combined library
     NSSet<NSString *> * override_fns;
+
+#if GGML_METAL_EMBED_LIBRARY
+    // Lazily compiled embedded-source libraries when a precompiled metallib omits a kernel.
+    id<MTLLibrary> fallback_objs[GGML_METAL_LIB_COUNT];
+    NSDictionary * prep;
+#endif
 
     ggml_metal_device_t dev;
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
@@ -406,14 +411,27 @@ static bool ggml_metal_library_compile_all(
     return ok;
 }
 
-// look for <name>.metallib as a bundle resource, then next to the running binary
+// look for <name>.metallib in GGML_METAL_PATH_RESOURCES, as a bundle resource, then next to the running binary
 static NSString * ggml_metal_find_metallib(NSBundle * bundle, NSString * name) {
     NSError * error = nil;
 
-    NSString * path_lib = [bundle pathForResource:name ofType:@"metallib"];
+    NSString * path_lib = nil;
+    NSString * path_resource = [[NSProcessInfo processInfo].environment objectForKey:@"GGML_METAL_PATH_RESOURCES"];
+    if (path_resource && [path_resource length] > 0) {
+        NSString * cand = [path_resource stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"metallib"]];
+        if ([[NSFileManager defaultManager] isReadableFileAtPath:cand]) {
+            path_lib = cand;
+        }
+    }
     if (path_lib == nil) {
-        // Try to find the resource in the directory where the current binary located.
-        NSString * bin_cur = [[NSProcessInfo processInfo] arguments][0];
+        path_lib = [bundle pathForResource:name ofType:@"metallib"];
+    }
+    if (path_lib == nil) {
+        // Try to find the resource in the directory where the current binary is located.
+        NSString * bin_cur = [bundle executablePath];
+        if (bin_cur == nil || [bin_cur length] == 0) {
+            bin_cur = [[NSProcessInfo processInfo] arguments][0];
+        }
         NSString * bin_dir = [bin_cur stringByDeletingLastPathComponent];
 
         NSString * path_lib_default = [NSString pathWithComponents:@[bin_dir, [name stringByAppendingPathExtension:@"metallib"]]];
@@ -446,6 +464,24 @@ static NSString * ggml_metal_find_metallib(NSBundle * bundle, NSString * name) {
     return path_lib;
 }
 
+#if GGML_METAL_EMBED_LIBRARY
+// start/end symbols emitted by CMake (see CMakeLists.txt), one pair per kind
+#define X(e, s) extern const char ggml_metallib_##s##_start[]; extern const char ggml_metallib_##s##_end[];
+GGML_METAL_LIBS
+#undef X
+
+static const char * const k_ggml_embed_start[GGML_METAL_LIB_COUNT] = {
+#define X(e, s) [GGML_METAL_LIB_##e] = ggml_metallib_##s##_start,
+    GGML_METAL_LIBS
+#undef X
+};
+static const char * const k_ggml_embed_end[GGML_METAL_LIB_COUNT] = {
+#define X(e, s) [GGML_METAL_LIB_##e] = ggml_metallib_##s##_end,
+    GGML_METAL_LIBS
+#undef X
+};
+#endif
+
 ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     id<MTLDevice> device = ggml_metal_device_get_obj(dev);
 
@@ -466,30 +502,93 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
 #endif
 
+#ifdef SWIFT_PACKAGE
+    NSBundle * bundle = SWIFTPM_MODULE_BUNDLE;
+#else
+    NSBundle * bundle = [NSBundle bundleForClass:[GGMLMetalClass class]];
+#endif
+
+    // Prefer a pre-compiled metallib (bundle resource, GGML_METAL_PATH_RESOURCES, or next to the
+    // binary) to avoid first-launch MSL compilation; embedded builds fall back to embedded source
+    // if the metallib is absent, belongs to the host app, or fails to load.
+    {
+        const int64_t t_start = ggml_time_us();
+        NSError * error = nil;
+        NSString * path_lib = ggml_metal_find_metallib(bundle, @"default");
+
+        if (path_lib != nil) {
+            NSURL * libURL = [NSURL fileURLWithPath:path_lib];
+            id<MTLLibrary> lib_def = [device newLibraryWithURL:libURL error:&error];
+            bool use_precompiled = (lib_def != nil);
+#if GGML_METAL_EMBED_LIBRARY
+            if (use_precompiled && ![[lib_def functionNames] containsObject:@"kernel_cpy_f32_f32"]) {
+                // Unrelated host-app default.metallib; keep using the embedded ggml library.
+                use_precompiled = false;
+            }
+#endif
+            if (!lib_def) {
+#if GGML_METAL_EMBED_LIBRARY
+                GGML_LOG_WARN("%s: failed to load '%s' (%s) - falling back to embedded library\n",
+                              __func__, [path_lib UTF8String], [[error description] UTF8String]);
+#else
+                GGML_LOG_ERROR("%s: error: %s\n", __func__, [[error description] UTF8String]);
+                ggml_metal_library_free(res);
+                return NULL;
+#endif
+            }
+
+            id<MTLLibrary> lib_mm = nil;
+            if (use_precompiled && ggml_metal_device_get_props(dev)->has_tensor) {
+                NSString * path_mm = ggml_metal_find_metallib(bundle, @"ggml-tensor");
+                if (path_mm != nil) {
+                    error = nil;
+                    lib_mm = [device newLibraryWithURL:[NSURL fileURLWithPath:path_mm] error:&error];
+                    if (!lib_mm && error) {
+                        GGML_LOG_WARN("%s: failed to load '%s': %s\n",
+                                      __func__, [path_mm UTF8String], [[error description] UTF8String]);
+                    }
+                }
+                if (lib_mm) {
+                    GGML_LOG_INFO("%s: loaded '%s'\n", __func__, [path_mm UTF8String]);
+                } else {
+#if GGML_METAL_EMBED_LIBRARY
+                    GGML_LOG_INFO("%s: ggml-tensor.metallib unavailable - falling back to embedded library\n", __func__);
+                    use_precompiled = false;
+#else
+                    GGML_LOG_INFO("%s: ggml-tensor.metallib not found - disabling the tensor API\n", __func__);
+                    ggml_metal_device_disable_tensor(dev);
+#endif
+                }
+            }
+
+            if (use_precompiled) {
+                GGML_LOG_INFO("%s: loading '%s'\n", __func__, [path_lib UTF8String]);
+                res->objs[0]        = lib_def;
+                res->single_library = true;
+                if (lib_mm) {
+                    res->objs[GGML_METAL_LIB_MUL_MM] = lib_mm;
+                    res->override_fns                = [[NSSet setWithArray:[lib_mm functionNames]] retain];
+                }
+#if GGML_METAL_EMBED_LIBRARY
+                res->prep = [prep copy];
+#endif
+                GGML_LOG_INFO("%s: loaded in %.3f sec\n", __func__, (ggml_time_us() - t_start) / 1e6);
+                return res;
+            }
+
+            if (lib_mm)  { [lib_mm release]; }
+            if (lib_def) { [lib_def release]; }
+        }
+    }
+
 #if GGML_METAL_EMBED_LIBRARY
     GGML_LOG_INFO("%s: using embedded metal library\n", __func__);
-
-    // start/end symbols emitted by CMake (see CMakeLists.txt), one pair per kind
-#define X(e, s) extern const char ggml_metallib_##s##_start[]; extern const char ggml_metallib_##s##_end[];
-    GGML_METAL_LIBS
-#undef X
-
-    static const char * const lib_start[GGML_METAL_LIB_COUNT] = {
-#define X(e, s) [GGML_METAL_LIB_##e] = ggml_metallib_##s##_start,
-    GGML_METAL_LIBS
-#undef X
-    };
-    static const char * const lib_end[GGML_METAL_LIB_COUNT] = {
-#define X(e, s) [GGML_METAL_LIB_##e] = ggml_metallib_##s##_end,
-    GGML_METAL_LIBS
-#undef X
-    };
 
     const bool ok = ggml_metal_library_compile_all(res, device, prep,
         ^NSString * (int kind, NSError ** err) {
             (void) err;
-            return [[NSString alloc] initWithBytes:lib_start[kind]
-                                            length:(lib_end[kind] - lib_start[kind])
+            return [[NSString alloc] initWithBytes:k_ggml_embed_start[kind]
+                                            length:(k_ggml_embed_end[kind] - k_ggml_embed_start[kind])
                                           encoding:NSUTF8StringEncoding];
         }, "embedded data");
 
@@ -500,58 +599,6 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
 
     return res;
 #else
-#ifdef SWIFT_PACKAGE
-    NSBundle * bundle = SWIFTPM_MODULE_BUNDLE;
-#else
-    NSBundle * bundle = [NSBundle bundleForClass:[GGMLMetalClass class]];
-#endif
-
-    const int64_t t_start = ggml_time_us();
-
-    NSError * error = nil;
-    NSString * path_lib = ggml_metal_find_metallib(bundle, @"default");
-
-    if (path_lib != nil) {
-        // pre-compiled library found: a single combined default.metallib
-        NSURL * libURL = [NSURL fileURLWithPath:path_lib];
-        GGML_LOG_INFO("%s: loading '%s'\n", __func__, [path_lib UTF8String]);
-
-        res->objs[0]        = [device newLibraryWithURL:libURL error:&error];
-        res->single_library = true;
-        if (!res->objs[0]) {
-            GGML_LOG_ERROR("%s: error: %s\n", __func__, [[error description] UTF8String]);
-            ggml_metal_library_free(res);
-            return NULL;
-        }
-
-        // the tensor API kernels are built into a separate metallib
-        if (ggml_metal_device_get_props(dev)->has_tensor) {
-            NSString * path_mm = ggml_metal_find_metallib(bundle, @"ggml-tensor");
-
-            id<MTLLibrary> lib_mm = nil;
-            if (path_mm != nil) {
-                lib_mm = [device newLibraryWithURL:[NSURL fileURLWithPath:path_mm] error:&error];
-                if (!lib_mm && error) {
-                    GGML_LOG_ERROR("%s: %s\n", __func__, [[error description] UTF8String]);
-                }
-            }
-
-            if (lib_mm) {
-                GGML_LOG_INFO("%s: loaded '%s'\n", __func__, [path_mm UTF8String]);
-
-                res->objs[GGML_METAL_LIB_MUL_MM] = [lib_mm retain];
-                res->override_fns                = [[NSSet setWithArray:[lib_mm functionNames]] retain];
-            } else {
-                GGML_LOG_INFO("%s: ggml-tensor.metallib not found - disabling the tensor API\n", __func__);
-
-                ggml_metal_device_disable_tensor(dev);
-            }
-        }
-
-        GGML_LOG_INFO("%s: loaded in %.3f sec\n", __func__, (ggml_time_us() - t_start) / 1e6);
-        return res;
-    }
-
     // no pre-compiled metallib: fall back to compiling each kernel source separately
     GGML_LOG_INFO("%s: default.metallib not found, loading kernel sources\n", __func__);
 
@@ -690,6 +737,17 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
         [lib->override_fns release];
     }
 
+#if GGML_METAL_EMBED_LIBRARY
+    for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
+        if (lib->fallback_objs[kind]) {
+            [lib->fallback_objs[kind] release];
+        }
+    }
+    if (lib->prep) {
+        [lib->prep release];
+    }
+#endif
+
     ggml_metal_pipelines_free(lib->pipelines);
 
     [lib->lock release];
@@ -773,6 +831,40 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         } else {
             mtl_function = [mtl_lib newFunctionWithName:base_func constantValues:cv->obj error:&error];
         }
+#if GGML_METAL_EMBED_LIBRARY
+        if (!mtl_function && lib->single_library && lib->prep) {
+            const size_t base_len = strlen(base);
+            id<MTLDevice> fb_dev = ggml_metal_device_get_obj(lib->dev);
+            for (int kind = 0; kind < GGML_METAL_LIB_COUNT && !mtl_function; ++kind) {
+                const size_t src_len = (size_t) (k_ggml_embed_end[kind] - k_ggml_embed_start[kind]);
+                if (!memmem(k_ggml_embed_start[kind], src_len, base, base_len)) {
+                    continue;
+                }
+                if (!lib->fallback_objs[kind]) {
+                    NSString * src = [[NSString alloc] initWithBytes:k_ggml_embed_start[kind]
+                                                              length:src_len
+                                                            encoding:NSUTF8StringEncoding];
+                    MTLCompileOptions * opts = [MTLCompileOptions new];
+                    opts.preprocessorMacros = lib->prep;
+                    ggml_metal_compile_options_set_lang(opts, ggml_metal_device_get_props(lib->dev)->has_tensor);
+                    NSError * fb_err = nil;
+                    lib->fallback_objs[kind] = [fb_dev newLibraryWithSource:src options:opts error:&fb_err];
+                    [opts release];
+                    [src release];
+                    if (!lib->fallback_objs[kind]) {
+                        GGML_LOG_WARN("%s: fallback compile of '%s' failed: %s\n",
+                                      __func__, k_lib_names[kind], [[fb_err description] UTF8String]);
+                        continue;
+                    }
+                    GGML_LOG_INFO("%s: compiled embedded fallback '%s' for '%s'\n", __func__, k_lib_names[kind], base);
+                }
+                error = nil;
+                mtl_function = !cv
+                    ? [lib->fallback_objs[kind] newFunctionWithName:base_func]
+                    : [lib->fallback_objs[kind] newFunctionWithName:base_func constantValues:cv->obj error:&error];
+            }
+        }
+#endif
         if (!mtl_function) {
             [lib->lock unlock];
 
