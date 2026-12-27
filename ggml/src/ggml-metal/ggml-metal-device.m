@@ -989,7 +989,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
         res->keep_alive_s = 3*60;
     }
 
-    res->time_per_loop_ms = 5;
+    res->time_per_loop_ms = 1000;
     res->loops_per_s = 1000/res->time_per_loop_ms;
 
     GGML_LOG_INFO("%s: creating a residency set collection (keep_alive = %d s)\n", __func__, res->keep_alive_s);
@@ -1006,15 +1006,13 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     dispatch_group_async(res->d_group, d_queue, ^{
 #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
         if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
-              while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
-                  if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
+              while (!atomic_load_explicit(&res->d_stop, memory_order_acquire)) {
+                  if (atomic_load_explicit(&res->d_loop, memory_order_acquire) > 0) {
                       [res->lock lock];
 
                       for (int i = 0; i < (int) res->data.count; ++i) {
                           [res->data[i] requestResidency];
                       }
-
-                      atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 
                       [res->lock unlock];
                   } else {
@@ -1024,7 +1022,12 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                       continue;
                   }
 
-                  usleep(res->time_per_loop_ms * 1000);
+                  // wait on d_wake so shutdown wakes immediately; only count down
+                  // a tick when the full interval elapses, not on an early wake
+                  const dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t) res->time_per_loop_ms * NSEC_PER_MSEC);
+                  if (dispatch_semaphore_wait(res->d_wake, timeout) != 0) {
+                      atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_acq_rel);
+                  }
               }
         }
 #endif
@@ -1050,7 +1053,7 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
     // note: if you hit this assert, most likely you haven't deallocated all Metal resources before exiting
     GGML_ASSERT([rsets->data count] == 0);
 
-    atomic_store_explicit(&rsets->d_stop, true, memory_order_relaxed);
+    atomic_store_explicit(&rsets->d_stop, true, memory_order_release);
     dispatch_semaphore_signal(rsets->d_wake);
 
     dispatch_group_wait(rsets->d_group, DISPATCH_TIME_FOREVER);
@@ -1453,7 +1456,7 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
         return;
     }
 
-    const int prev = atomic_exchange_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
+    const int prev = atomic_exchange_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_acq_rel);
     if (prev <= 0) {
         // the heartbeat may be asleep: wake it
         dispatch_semaphore_signal(dev->rsets->d_wake);
