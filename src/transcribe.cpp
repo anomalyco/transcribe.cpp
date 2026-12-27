@@ -18,7 +18,9 @@
 #include "transcribe.h"
 
 #include "arch/silero_vad/silero_vad.h"
-#include "arch/whisper/bin_load.h"
+#ifdef TRANSCRIBE_ENABLE_MODEL_WHISPER
+#    include "arch/whisper/bin_load.h"
+#endif
 #include "ggml-backend.h"
 #include "ggml.h"  // ggml_log_set: route ggml diagnostics into our sink
 #include "transcribe-abi.h"
@@ -1146,15 +1148,23 @@ static transcribe_status transcribe_model_load_file_impl(const char *           
     }
 
     if (magic == 0x67676d6cu) {
-        auto header = [&](transcribe_model ** out) {
-            return silero_bin ? transcribe::silero_vad::load_from_bin_header(path, out) :
-                                transcribe::whisper::load_from_bin_header(path, out);
-        };
-        auto weights = [&](transcribe_model * model) {
-            return silero_bin ? transcribe::silero_vad::load_from_bin_weights(params, model) :
-                                transcribe::whisper::load_from_bin_weights(params, model);
-        };
-        return load_phases(params, header, weights, out_model);
+        if (silero_bin) {
+            return load_phases(
+                params,
+                [&](transcribe_model ** out) { return transcribe::silero_vad::load_from_bin_header(path, out); },
+                [&](transcribe_model * model) { return transcribe::silero_vad::load_from_bin_weights(params, model); },
+                out_model);
+        }
+#ifdef TRANSCRIBE_ENABLE_MODEL_WHISPER
+        return load_phases(
+            params, [&](transcribe_model ** out) { return transcribe::whisper::load_from_bin_header(path, out); },
+            [&](transcribe_model * model) { return transcribe::whisper::load_from_bin_weights(params, model); },
+            out_model);
+#else
+        transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                            "transcribe_model_load_file: architecture 'whisper' is not enabled in this build");
+        return TRANSCRIBE_ERR_UNSUPPORTED_ARCH;
+#endif
     }
 
     // Header-only GGUF inspection. The Loader is stack-allocated; if
@@ -1169,6 +1179,9 @@ static transcribe_status transcribe_model_load_file_impl(const char *           
     // the loader guarantees it is non-null and NUL-terminated.
     const transcribe::Arch * arch = transcribe::find_arch(loader.arch().c_str());
     if (arch == nullptr) {
+        transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                            "transcribe_model_load_file: unsupported or disabled architecture '%s'",
+                            loader.arch().c_str());
         return TRANSCRIBE_ERR_UNSUPPORTED_ARCH;
     }
 

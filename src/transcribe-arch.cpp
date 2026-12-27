@@ -121,19 +121,79 @@ const Arch * find_arch(const char * name) {
     }
 
     static const Arch * const k_archs[] = {
-        &parakeet::arch,     &cohere::arch,
-        &canary::arch,       &qwen3_asr::arch,
-        &voxtral::arch,      &voxtral_realtime::arch,
-        &canary_qwen::arch,  &whisper::arch,
-        &moonshine::arch,    &moonshine_streaming::arch,
-        &sensevoice::arch,   &funasr_nano::arch,
-        &gigaam::arch,       &granite::arch,
-        &granite_nar::arch,  &medasr::arch,
-        &moss::arch,         &sortformer::arch,
-        &granite5_ctc::arch, &ecapa_tdnn::arch,
-        &silero_vad::arch,   &smart_turn::arch,
-        &sava::arch,         &nemotron3_diar::arch,
+#ifdef TRANSCRIBE_ENABLE_MODEL_PARAKEET
+        &parakeet::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_COHERE
+        &cohere::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_CANARY
+        &canary::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_QWEN3_ASR
+        &qwen3_asr::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_VOXTRAL
+        &voxtral::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_VOXTRAL_REALTIME
+        &voxtral_realtime::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_CANARY_QWEN
+        &canary_qwen::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_WHISPER
+        &whisper::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_MOONSHINE
+        &moonshine::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_MOONSHINE_STREAMING
+        &moonshine_streaming::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_SENSEVOICE
+        &sensevoice::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_FUNASR_NANO
+        &funasr_nano::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_GIGAAM
+        &gigaam::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_GRANITE
+        &granite::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_GRANITE_NAR
+        &granite_nar::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_MEDASR
+        &medasr::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_MOSS
+        &moss::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_SORTFORMER
+        &sortformer::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_GRANITE5_CTC
+        &granite5_ctc::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_ECAPA_TDNN
+        &ecapa_tdnn::arch,
+#endif
+        &silero_vad::arch,
+#ifdef TRANSCRIBE_ENABLE_MODEL_SMART_TURN
+        &smart_turn::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_SAVA
+        &sava::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_NEMOTRON3_DIAR
+        &nemotron3_diar::arch,
+#endif
+#ifdef TRANSCRIBE_ENABLE_MODEL_COHERE_V2
         &cohere_v2::arch,
+#endif
     };
     constexpr size_t k_n = sizeof(k_archs) / sizeof(k_archs[0]);
 

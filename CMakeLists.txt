@@ -127,6 +127,7 @@ option(TRANSCRIBE_CUDA           "Enable CUDA backend"      OFF)  # opt-in; Linu
 option(TRANSCRIBE_HIP            "Enable HIP/ROCm backend"  OFF)  # opt-in; Linux + ROCm 6.1+
 option(TRANSCRIBE_SANITIZE       "Enable ASan + UBSan"      OFF)
 option(TRANSCRIBE_LTO            "Enable LTO in Release"    OFF)
+set(TRANSCRIBE_MODELS "ALL" CACHE STRING "Semicolon-separated list of model families to compile, or ALL")
 
 # Library link mode and wheel-hygiene switches.
 #

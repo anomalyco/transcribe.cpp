@@ -761,7 +761,13 @@ transcribe_status load_header(Loader &                             loader,
     {
         const int64_t k_embedded = gguf_find_key(loader.gguf(), "stt.parakeet.diarizer.embedded");
         if (k_embedded >= 0 && gguf_get_val_bool(loader.gguf(), k_embedded)) {
+#ifdef TRANSCRIBE_ENABLE_MODEL_SORTFORMER
             transcribe::set_feature(m.get(), TRANSCRIBE_FEATURE_DIARIZATION, true);
+#else
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                    "parakeet: embedded sortformer diarizer requires 'sortformer' in TRANSCRIBE_MODELS");
+            return TRANSCRIBE_ERR_UNSUPPORTED_ARCH;
+#endif
         }
     }
 
@@ -845,6 +851,7 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
     {
         const int64_t k_embedded = gguf_find_key(gguf_data, "stt.parakeet.diarizer.embedded");
         if (k_embedded >= 0 && gguf_get_val_bool(gguf_data, k_embedded)) {
+#ifdef TRANSCRIBE_ENABLE_MODEL_SORTFORMER
             const int64_t k_prefix = gguf_find_key(gguf_data, "stt.parakeet.diarizer.tensor_prefix");
             const char *  prefix   = (k_prefix >= 0) ? gguf_get_val_str(gguf_data, k_prefix) : "sortformer.";
             m->diar                = std::make_unique<transcribe::sortformer::SortformerEmbedded>();
@@ -854,6 +861,10 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
                 gguf_free(gguf_data);
                 return st;
             }
+#else
+            gguf_free(gguf_data);
+            return TRANSCRIBE_ERR_UNSUPPORTED_ARCH;
+#endif
         }
     }
 
@@ -880,6 +891,7 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         return st;
     }
 
+#ifdef TRANSCRIBE_ENABLE_MODEL_SORTFORMER
     // Multitalker bundle post-load: fuse the diarizer conformer's BN (needs
     // uploaded data) and build its ceil-framed mel frontend.
     if (m->diar != nullptr) {
@@ -902,6 +914,7 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
             m->diar_mel.emplace(cfg);
         }
     }
+#endif
 
     return TRANSCRIBE_OK;
 }
@@ -2109,9 +2122,11 @@ transcribe_status run(transcribe_session *          session,
     // orchestrator (per-speaker passes + merged speaker-tagged result).
     // Without an embedded diarizer the dispatcher has already WARNed and we
     // proceed single-speaker, preserving the shipped behavior.
+#ifdef TRANSCRIBE_ENABLE_MODEL_SORTFORMER
     if (params != nullptr && params->diarize == TRANSCRIBE_DIARIZE_MODE_ON && pm->diar != nullptr) {
         return run_multitalker(pc, pm, pcm, n_samples, params);
     }
+#endif
 
     if (needs_longform(pm, n_samples)) {
         return run_longform(pc, pm, pcm, n_samples, params);
@@ -4415,41 +4430,3 @@ extern const Arch arch = {
 };
 
 }  // namespace transcribe::parakeet
-
-// ---------------------------------------------------------------------------
-// Public parakeet extension init functions (global scope, C linkage).
-// Defined here so transcribe.cpp stays family-agnostic; each stamps the
-// transcribe_ext header (size + kind) and the field defaults.
-// ---------------------------------------------------------------------------
-
-extern "C" void transcribe_parakeet_stream_ext_init(struct transcribe_parakeet_stream_ext * p) {
-    if (p == nullptr) {
-        return;
-    }
-    std::memset(p, 0, sizeof(*p));
-    p->ext.size          = sizeof(*p);
-    p->ext.kind          = TRANSCRIBE_EXT_KIND_PARAKEET_STREAM;
-    p->att_context_right = -1;  // model default (max accuracy / max latency)
-}
-
-extern "C" void transcribe_parakeet_vocabulary_ext_init(struct transcribe_parakeet_vocabulary_ext * p) {
-    if (p == nullptr) {
-        return;
-    }
-    std::memset(p, 0, sizeof(*p));
-    p->ext.size = sizeof(*p);
-    p->ext.kind = TRANSCRIBE_EXT_KIND_PARAKEET_VOCABULARY;
-    p->boost    = -1.0f;  // family default
-}
-
-extern "C" void transcribe_parakeet_buffered_stream_ext_init(struct transcribe_parakeet_buffered_stream_ext * p) {
-    if (p == nullptr) {
-        return;
-    }
-    std::memset(p, 0, sizeof(*p));
-    p->ext.size = sizeof(*p);
-    p->ext.kind = TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM;
-    p->left_ms  = -1;  // model default
-    p->chunk_ms = -1;
-    p->right_ms = -1;
-}

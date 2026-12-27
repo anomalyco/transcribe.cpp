@@ -106,6 +106,14 @@ if(BUILD_SHARED_LIBS)
     return()
 endif()
 
+if(NOT TRANSCRIBE_ALL_MODELS_ENABLED)
+    message(STATUS
+        "transcribe: subset model build (TRANSCRIBE_MODELS=${TRANSCRIBE_MODELS}) "
+        "— registering only the public-ABI smoke; the C++ white-box test suite "
+        "requires -DTRANSCRIBE_MODELS=ALL.")
+    return()
+endif()
+
 # -----------------------------------------------------------------------------
 # Backend classification unit test
 # -----------------------------------------------------------------------------
