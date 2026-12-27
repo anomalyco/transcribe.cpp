@@ -5,10 +5,14 @@
 // agnostic (matching parakeet/moonshine). Public ABI from
 // include/transcribe/whisper.h.
 
-#include "transcribe-abi.h"    // check_struct_size, copy_out_prefix
-#include "transcribe-arch.h"   // Arch (session->model->arch)
-#include "transcribe-model.h"  // transcribe_model (session->model)
-#include "whisper.h"           // WhisperSession (+ transcribe/whisper.h, transcribe-session.h)
+#include "transcribe-abi.h"        // check_struct_size, copy_out_prefix
+#ifdef TRANSCRIBE_ENABLE_MODEL_WHISPER
+#    include "transcribe-arch.h"   // Arch (session->model->arch)
+#    include "transcribe-model.h"  // transcribe_model (session->model)
+#    include "whisper.h"           // WhisperSession (+ transcribe/whisper.h, transcribe-session.h)
+#else
+#    include "transcribe/whisper.h"
+#endif
 
 #include <cstddef>
 #include <cstring>
@@ -27,6 +31,7 @@ constexpr size_t k_min_whisper_chunk_trace_size = offsetof(struct transcribe_whi
 // downcast via the model's arch name rather than RTTI so non-RTTI builds
 // keep working. Non-Whisper sessions and out-of-range indices are defined
 // as zeroed/empty returns.
+#ifdef TRANSCRIBE_ENABLE_MODEL_WHISPER
 const transcribe::whisper::WhisperSession * maybe_whisper_context(const struct transcribe_session * session) {
     if (session == nullptr) {
         return nullptr;
@@ -43,6 +48,7 @@ const transcribe::whisper::WhisperSession * maybe_whisper_context(const struct t
     }
     return static_cast<const transcribe::whisper::WhisperSession *>(session);
 }
+#endif
 
 }  // namespace
 
@@ -76,11 +82,16 @@ extern "C" void transcribe_whisper_run_ext_init(struct transcribe_whisper_run_ex
 
 // Chunk-trace accessors.
 extern "C" int transcribe_get_whisper_chunk_count(const struct transcribe_session * session) {
+#ifdef TRANSCRIBE_ENABLE_MODEL_WHISPER
     const auto * wc = maybe_whisper_context(session);
     if (wc == nullptr) {
         return 0;
     }
     return static_cast<int>(wc->chunk_traces.size());
+#else
+    (void) session;
+    return 0;
+#endif
 }
 
 extern "C" transcribe_status transcribe_get_whisper_chunk_trace(const struct transcribe_session *       session,
@@ -97,6 +108,7 @@ extern "C" transcribe_status transcribe_get_whisper_chunk_trace(const struct tra
     transcribe_whisper_chunk_trace zero{};
     zero.struct_size = caller_size;
     copy_out_prefix(out_trace, &zero, caller_size, sizeof(zero));
+#ifdef TRANSCRIBE_ENABLE_MODEL_WHISPER
     const auto * wc = maybe_whisper_context(session);
     if (wc == nullptr) {
         return TRANSCRIBE_OK;
@@ -107,5 +119,9 @@ extern "C" transcribe_status transcribe_get_whisper_chunk_trace(const struct tra
     transcribe_whisper_chunk_trace staged = wc->chunk_traces[static_cast<size_t>(i)];
     staged.struct_size                    = caller_size;
     copy_out_prefix(out_trace, &staged, caller_size, sizeof(staged));
+#else
+    (void) session;
+    (void) i;
+#endif
     return TRANSCRIBE_OK;
 }

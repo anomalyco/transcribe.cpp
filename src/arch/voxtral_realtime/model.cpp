@@ -2643,16 +2643,3 @@ extern const Arch arch = {
 };
 
 }  // namespace transcribe::voxtral_realtime
-
-// Public streaming-extension initializer (C ABI). Mirrors the per-family
-// pattern used by parakeet / moonshine_streaming.
-extern "C" void transcribe_voxtral_realtime_stream_ext_init(struct transcribe_voxtral_realtime_stream_ext * p) {
-    if (p == nullptr) {
-        return;
-    }
-    std::memset(p, 0, sizeof(*p));
-    p->ext.size               = sizeof(*p);
-    p->ext.kind               = TRANSCRIBE_EXT_KIND_VOXTRAL_REALTIME_STREAM;
-    p->num_delay_tokens       = -1;
-    p->min_decode_interval_ms = -1;
-}

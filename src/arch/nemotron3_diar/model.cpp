@@ -965,13 +965,3 @@ extern const Arch arch = {
 };
 
 }  // namespace transcribe::nemotron3_diar
-
-extern "C" void transcribe_nemotron3_diar_diarize_ext_init(struct transcribe_nemotron3_diar_diarize_ext * p) {
-    if (p == nullptr) {
-        return;
-    }
-    std::memset(p, 0, sizeof(*p));
-    p->ext.size = sizeof(*p);
-    p->ext.kind = TRANSCRIBE_EXT_KIND_NEMOTRON3_DIAR_DIARIZE;
-    p->preset   = TRANSCRIBE_NEMOTRON3_DIAR_PRESET_DEFAULT;
-}

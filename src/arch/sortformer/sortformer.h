@@ -181,7 +181,12 @@ struct DiarStreamScratch {
     std::vector<float>    stream_preds_host;  // [T_concat * n_spk] Graph B readback
 
     DiarStreamScratch() = default;
-    ~DiarStreamScratch();
+
+    ~DiarStreamScratch() {
+        if (compute_ctx != nullptr) {
+            ggml_free(compute_ctx);
+        }
+    }
 };
 
 // One DIARIZE stream: the PCM from the next mel segment's start and the mel

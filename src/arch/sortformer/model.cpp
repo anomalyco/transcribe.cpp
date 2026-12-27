@@ -62,12 +62,6 @@ SortformerModel::~SortformerModel() {
     plan.primary = nullptr;
 }
 
-DiarStreamScratch::~DiarStreamScratch() {
-    if (compute_ctx != nullptr) {
-        ggml_free(compute_ctx);
-    }
-}
-
 namespace {
 
 // Map the Sortformer hparams onto the parakeet encoder hparams that
@@ -1377,19 +1371,3 @@ extern const Arch arch = {
 };
 
 }  // namespace transcribe::sortformer
-
-// ---------------------------------------------------------------------------
-// Public sortformer extension init function (global scope, C linkage).
-// Defined here so transcribe.cpp stays family-agnostic; stamps the
-// transcribe_ext header (size + kind) and the preset default.
-// ---------------------------------------------------------------------------
-
-extern "C" void transcribe_sortformer_diarize_ext_init(struct transcribe_sortformer_diarize_ext * p) {
-    if (p == nullptr) {
-        return;
-    }
-    std::memset(p, 0, sizeof(*p));
-    p->ext.size = sizeof(*p);
-    p->ext.kind = TRANSCRIBE_EXT_KIND_SORTFORMER_DIARIZE;
-    p->preset   = TRANSCRIBE_SORTFORMER_PRESET_DEFAULT;
-}

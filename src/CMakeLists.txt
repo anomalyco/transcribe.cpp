@@ -10,6 +10,314 @@
 # them at runtime via the ggml device registry; no per-backend compile
 # defs are needed on libtranscribe itself.
 
+# -----------------------------------------------------------------------------
+# Model family selection (TRANSCRIBE_MODELS)
+# -----------------------------------------------------------------------------
+#
+# silero_vad is always compiled alongside the shared DSP/tokenizer/GGUF core;
+# listing it explicitly in TRANSCRIBE_MODELS is accepted as a no-op.
+set(_transcribe_optional_models
+    parakeet
+    cohere
+    cohere_v2
+    canary
+    qwen3_asr
+    moss
+    sortformer
+    nemotron3_diar
+    ecapa_tdnn
+    smart_turn
+    sava
+    voxtral
+    voxtral_realtime
+    canary_qwen
+    whisper
+    moonshine
+    moonshine_streaming
+    sensevoice
+    funasr_nano
+    gigaam
+    granite
+    granite5_ctc
+    granite_nar
+    medasr
+)
+set(_transcribe_known_models ${_transcribe_optional_models} silero_vad)
+
+if(TRANSCRIBE_MODELS STREQUAL "")
+    message(FATAL_ERROR
+        "TRANSCRIBE_MODELS must not be empty. Pass ALL or a semicolon-separated "
+        "subset of: ${_transcribe_known_models}")
+elseif(TRANSCRIBE_MODELS STREQUAL "ALL")
+    set(_transcribe_enabled_models ${_transcribe_optional_models})
+else()
+    set(_transcribe_enabled_models "")
+    foreach(_m IN LISTS TRANSCRIBE_MODELS)
+        string(STRIP "${_m}" _m)
+        if(NOT _m IN_LIST _transcribe_known_models)
+            message(FATAL_ERROR
+                "Unknown model family '${_m}' in TRANSCRIBE_MODELS. "
+                "Valid values: ALL;${_transcribe_known_models}")
+        endif()
+        if(NOT _m STREQUAL "silero_vad")
+            list(APPEND _transcribe_enabled_models "${_m}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _transcribe_enabled_models)
+endif()
+
+list(LENGTH _transcribe_optional_models _transcribe_n_optional)
+list(LENGTH _transcribe_enabled_models _transcribe_n_enabled)
+if(_transcribe_n_enabled EQUAL _transcribe_n_optional)
+    set(TRANSCRIBE_ALL_MODELS_ENABLED ON PARENT_SCOPE)
+    message(STATUS "transcribe: models = ALL (${_transcribe_n_optional} families + silero_vad)")
+else()
+    set(TRANSCRIBE_ALL_MODELS_ENABLED OFF PARENT_SCOPE)
+    message(STATUS "transcribe: models = ${_transcribe_enabled_models} (+ silero_vad)")
+endif()
+
+set(_transcribe_model_defs "")
+foreach(_m IN LISTS _transcribe_enabled_models)
+    string(TOUPPER "${_m}" _m_upper)
+    list(APPEND _transcribe_model_defs "TRANSCRIBE_ENABLE_MODEL_${_m_upper}")
+endforeach()
+
+set(_transcribe_model_sources "")
+if("parakeet" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/parakeet/model.cpp
+        arch/parakeet/longform.cpp
+        arch/parakeet/capabilities.cpp
+        arch/parakeet/weights.cpp
+        arch/parakeet/encoder.cpp
+        arch/parakeet/decoder.cpp
+        arch/parakeet/vocabulary.cpp
+    )
+    if("sortformer" IN_LIST _transcribe_enabled_models)
+        list(APPEND _transcribe_model_sources arch/parakeet/multitalker.cpp)
+    endif()
+endif()
+if("cohere" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/cohere/model.cpp
+        arch/cohere/capabilities.cpp
+        arch/cohere/weights.cpp
+        arch/cohere/encoder.cpp
+        arch/cohere/decoder.cpp
+    )
+endif()
+if("cohere_v2" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/cohere_v2/model.cpp
+        arch/cohere_v2/capabilities.cpp
+        arch/cohere_v2/weights.cpp
+        arch/cohere_v2/encoder.cpp
+        arch/cohere_v2/decoder.cpp
+        arch/cohere_v2/longform.cpp
+        arch/cohere_v2/text.cpp
+        arch/cohere_v2/align.cpp
+    )
+endif()
+if("canary" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/canary/model.cpp
+        arch/canary/capabilities.cpp
+        arch/canary/weights.cpp
+        arch/canary/encoder.cpp
+        arch/canary/decoder.cpp
+    )
+endif()
+if("qwen3_asr" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/qwen3_asr/model.cpp
+        arch/qwen3_asr/capabilities.cpp
+        arch/qwen3_asr/weights.cpp
+        arch/qwen3_asr/encoder.cpp
+        arch/qwen3_asr/decoder.cpp
+    )
+endif()
+if("moss" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/moss/model.cpp
+        arch/moss/capabilities.cpp
+        arch/moss/diarize.cpp
+        arch/moss/weights.cpp
+        arch/moss/encoder.cpp
+        arch/moss/decoder.cpp
+    )
+endif()
+if("sortformer" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/sortformer/model.cpp
+        arch/sortformer/stream.cpp
+        arch/sortformer/weights.cpp
+    )
+    # Sortformer reuses parakeet::build_encoder_graph.
+    if(NOT "parakeet" IN_LIST _transcribe_enabled_models)
+        list(APPEND _transcribe_model_sources arch/parakeet/encoder.cpp)
+    endif()
+endif()
+if("nemotron3_diar" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/nemotron3_diar/model.cpp
+        arch/nemotron3_diar/stream.cpp
+        arch/nemotron3_diar/weights.cpp
+    )
+endif()
+if("ecapa_tdnn" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/ecapa_tdnn/graph.cpp
+        arch/ecapa_tdnn/model.cpp
+        arch/ecapa_tdnn/weights.cpp
+    )
+endif()
+if("smart_turn" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/smart_turn/model.cpp
+    )
+    # smart_turn reuses Whisper's frontend/encoder helpers.
+    if(NOT "whisper" IN_LIST _transcribe_enabled_models)
+        list(APPEND _transcribe_model_sources
+            arch/whisper/weights.cpp
+            arch/whisper/encoder.cpp
+        )
+    endif()
+endif()
+if("sava" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/sava/graph.cpp
+        arch/sava/model.cpp
+        arch/sava/weights.cpp
+    )
+endif()
+if("voxtral" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/voxtral/model.cpp
+        arch/voxtral/capabilities.cpp
+        arch/voxtral/weights.cpp
+        arch/voxtral/encoder.cpp
+        arch/voxtral/decoder.cpp
+    )
+endif()
+if("voxtral_realtime" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/voxtral_realtime/model.cpp
+        arch/voxtral_realtime/capabilities.cpp
+        arch/voxtral_realtime/weights.cpp
+        arch/voxtral_realtime/encoder.cpp
+        arch/voxtral_realtime/decoder.cpp
+    )
+endif()
+if("canary_qwen" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/canary_qwen/model.cpp
+        arch/canary_qwen/capabilities.cpp
+        arch/canary_qwen/weights.cpp
+        arch/canary_qwen/encoder.cpp
+        arch/canary_qwen/decoder.cpp
+    )
+endif()
+if("whisper" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/whisper/model.cpp
+        arch/whisper/capabilities.cpp
+        arch/whisper/weights.cpp
+        arch/whisper/encoder.cpp
+        arch/whisper/decoder.cpp
+        arch/whisper/bin_load.cpp
+        # Vendored miniz (src/third_party/miniz, see its UPSTREAM file): the
+        # deflate compressor behind Whisper's compression-ratio heuristic.
+        # Compiled into libtranscribe itself so the static/shared artifact is
+        # self-contained (no external zlib to find, link, or stage). Trim flags
+        # + warning suppression are set below.
+        third_party/miniz/miniz.c
+    )
+endif()
+if("moonshine" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/moonshine/model.cpp
+        arch/moonshine/capabilities.cpp
+        arch/moonshine/weights.cpp
+        arch/moonshine/encoder.cpp
+        arch/moonshine/decoder.cpp
+    )
+endif()
+if("moonshine_streaming" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/moonshine_streaming/model.cpp
+        arch/moonshine_streaming/capabilities.cpp
+        arch/moonshine_streaming/weights.cpp
+        arch/moonshine_streaming/encoder.cpp
+        arch/moonshine_streaming/decoder.cpp
+    )
+endif()
+if("sensevoice" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/sensevoice/model.cpp
+        arch/sensevoice/capabilities.cpp
+        arch/sensevoice/weights.cpp
+        arch/sensevoice/encoder.cpp
+    )
+endif()
+if("funasr_nano" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/funasr_nano/model.cpp
+        arch/funasr_nano/capabilities.cpp
+        arch/funasr_nano/weights.cpp
+        arch/funasr_nano/encoder.cpp
+        arch/funasr_nano/decoder.cpp
+        arch/funasr_nano/adaptor.cpp
+    )
+endif()
+if("gigaam" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/gigaam/model.cpp
+        arch/gigaam/capabilities.cpp
+        arch/gigaam/weights.cpp
+        arch/gigaam/encoder.cpp
+        arch/gigaam/decoder.cpp
+        arch/gigaam/mel.cpp
+    )
+endif()
+if("granite" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/granite/model.cpp
+        arch/granite/diarize.cpp
+        arch/granite/capabilities.cpp
+        arch/granite/weights.cpp
+        arch/granite/encoder.cpp
+        arch/granite/projector.cpp
+        arch/granite/decoder.cpp
+    )
+endif()
+if("granite5_ctc" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/granite5_ctc/model.cpp
+        arch/granite5_ctc/capabilities.cpp
+        arch/granite5_ctc/weights.cpp
+        arch/granite5_ctc/encoder.cpp
+        arch/granite5_ctc/decoder.cpp
+    )
+endif()
+if("granite_nar" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/granite_nar/model.cpp
+        arch/granite_nar/capabilities.cpp
+        arch/granite_nar/weights.cpp
+        arch/granite_nar/encoder.cpp
+        arch/granite_nar/projector.cpp
+        arch/granite_nar/decoder.cpp
+    )
+endif()
+if("medasr" IN_LIST _transcribe_enabled_models)
+    list(APPEND _transcribe_model_sources
+        arch/medasr/model.cpp
+        arch/medasr/capabilities.cpp
+        arch/medasr/weights.cpp
+        arch/medasr/encoder.cpp
+    )
+endif()
+
 add_library(transcribe
     transcribe.cpp
     transcribe-asr.cpp
@@ -19,6 +327,7 @@ add_library(transcribe
     transcribe-turn.cpp
     transcribe-loader.cpp
     transcribe-arch.cpp
+    transcribe-ext-init.cpp
     transcribe-meta.cpp
     transcribe-kaldi-fbank.cpp
     transcribe-mel.cpp
@@ -41,136 +350,12 @@ add_library(transcribe
     sanm/sanm.cpp
     causal_lm/causal_lm.cpp
     granite_conformer/shaw_attn.cpp
-    arch/parakeet/model.cpp
-    arch/parakeet/longform.cpp
-    arch/parakeet/multitalker.cpp
-    arch/parakeet/capabilities.cpp
-    arch/parakeet/weights.cpp
-    arch/parakeet/encoder.cpp
-    arch/parakeet/decoder.cpp
-    arch/parakeet/vocabulary.cpp
-    arch/cohere/model.cpp
-    arch/cohere/capabilities.cpp
-    arch/cohere/weights.cpp
-    arch/cohere/encoder.cpp
-    arch/cohere/decoder.cpp
-    arch/cohere_v2/model.cpp
-    arch/cohere_v2/capabilities.cpp
-    arch/cohere_v2/weights.cpp
-    arch/cohere_v2/encoder.cpp
-    arch/cohere_v2/decoder.cpp
-    arch/cohere_v2/longform.cpp
-    arch/cohere_v2/text.cpp
-    arch/cohere_v2/align.cpp
-    arch/canary/model.cpp
-    arch/canary/capabilities.cpp
-    arch/canary/weights.cpp
-    arch/canary/encoder.cpp
-    arch/canary/decoder.cpp
-    arch/qwen3_asr/model.cpp
-    arch/qwen3_asr/capabilities.cpp
-    arch/qwen3_asr/weights.cpp
-    arch/qwen3_asr/encoder.cpp
-    arch/qwen3_asr/decoder.cpp
-    arch/moss/model.cpp
-    arch/moss/capabilities.cpp
-    arch/moss/diarize.cpp
-    arch/moss/weights.cpp
-    arch/moss/encoder.cpp
-    arch/moss/decoder.cpp
-    arch/sortformer/model.cpp
-    arch/sortformer/stream.cpp
-    arch/sortformer/weights.cpp
-    arch/nemotron3_diar/model.cpp
-    arch/nemotron3_diar/stream.cpp
-    arch/nemotron3_diar/weights.cpp
-    arch/ecapa_tdnn/graph.cpp
-    arch/ecapa_tdnn/model.cpp
-    arch/ecapa_tdnn/weights.cpp
     arch/silero_vad/decoder.cpp
     arch/silero_vad/encoder.cpp
     arch/silero_vad/model.cpp
     arch/silero_vad/weights.cpp
-    arch/smart_turn/model.cpp
-    arch/sava/graph.cpp
-    arch/sava/model.cpp
-    arch/sava/weights.cpp
-    arch/voxtral/model.cpp
-    arch/voxtral/capabilities.cpp
-    arch/voxtral/weights.cpp
-    arch/voxtral/encoder.cpp
-    arch/voxtral/decoder.cpp
-    arch/voxtral_realtime/model.cpp
-    arch/voxtral_realtime/capabilities.cpp
-    arch/voxtral_realtime/weights.cpp
-    arch/voxtral_realtime/encoder.cpp
-    arch/voxtral_realtime/decoder.cpp
-    arch/canary_qwen/model.cpp
-    arch/canary_qwen/capabilities.cpp
-    arch/canary_qwen/weights.cpp
-    arch/canary_qwen/encoder.cpp
-    arch/canary_qwen/decoder.cpp
-    arch/whisper/model.cpp
-    arch/whisper/capabilities.cpp
-    arch/whisper/weights.cpp
-    arch/whisper/encoder.cpp
-    arch/whisper/decoder.cpp
-    arch/whisper/bin_load.cpp
     arch/whisper/public.cpp
-    arch/moonshine/model.cpp
-    arch/moonshine/capabilities.cpp
-    arch/moonshine/weights.cpp
-    arch/moonshine/encoder.cpp
-    arch/moonshine/decoder.cpp
-    arch/moonshine_streaming/model.cpp
-    arch/moonshine_streaming/capabilities.cpp
-    arch/moonshine_streaming/weights.cpp
-    arch/moonshine_streaming/encoder.cpp
-    arch/moonshine_streaming/decoder.cpp
-    arch/sensevoice/model.cpp
-    arch/sensevoice/capabilities.cpp
-    arch/sensevoice/weights.cpp
-    arch/sensevoice/encoder.cpp
-    arch/funasr_nano/model.cpp
-    arch/funasr_nano/capabilities.cpp
-    arch/funasr_nano/weights.cpp
-    arch/funasr_nano/encoder.cpp
-    arch/funasr_nano/decoder.cpp
-    arch/funasr_nano/adaptor.cpp
-    arch/gigaam/model.cpp
-    arch/gigaam/capabilities.cpp
-    arch/gigaam/weights.cpp
-    arch/gigaam/encoder.cpp
-    arch/gigaam/decoder.cpp
-    arch/gigaam/mel.cpp
-    arch/granite/model.cpp
-    arch/granite/diarize.cpp
-    arch/granite/capabilities.cpp
-    arch/granite/weights.cpp
-    arch/granite/encoder.cpp
-    arch/granite/projector.cpp
-    arch/granite/decoder.cpp
-    arch/granite5_ctc/model.cpp
-    arch/granite5_ctc/capabilities.cpp
-    arch/granite5_ctc/weights.cpp
-    arch/granite5_ctc/encoder.cpp
-    arch/granite5_ctc/decoder.cpp
-    arch/granite_nar/model.cpp
-    arch/granite_nar/capabilities.cpp
-    arch/granite_nar/weights.cpp
-    arch/granite_nar/encoder.cpp
-    arch/granite_nar/projector.cpp
-    arch/granite_nar/decoder.cpp
-    arch/medasr/model.cpp
-    arch/medasr/capabilities.cpp
-    arch/medasr/weights.cpp
-    arch/medasr/encoder.cpp
-    # Vendored miniz (src/third_party/miniz, see its UPSTREAM file): the
-    # deflate compressor behind Whisper's compression-ratio heuristic. Compiled
-    # into libtranscribe itself so the static/shared artifact is self-contained
-    # (no external zlib to find, link, or stage). Trim flags + warning
-    # suppression are set below.
-    third_party/miniz/miniz.c
+    ${_transcribe_model_sources}
 )
 
 target_include_directories(transcribe
@@ -190,6 +375,7 @@ target_compile_definitions(transcribe
         # transcribe_version_commit(). Falls back to "unknown" in the source
         # (see transcribe.cpp) when the build tree has no git metadata.
         TRANSCRIBE_COMMIT="${TRANSCRIBE_BUILD_COMMIT}"
+        ${_transcribe_model_defs}
 )
 
 if(TRANSCRIBE_GGML_BACKEND_DL)
@@ -343,10 +529,12 @@ target_compile_definitions(transcribe PRIVATE
 # miniz is third-party C; its style trips our -Wshadow/-Wpedantic/-Wextra set.
 # Silence warnings for this one translation unit only (-w / MSVC /w wins over
 # the project flags transcribe_apply_warnings appends to the whole target).
-if(MSVC)
-    set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_OPTIONS "/w")
-else()
-    set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_OPTIONS "-w")
+if("whisper" IN_LIST _transcribe_enabled_models)
+    if(MSVC)
+        set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_OPTIONS "/w")
+    else()
+        set_source_files_properties(third_party/miniz/miniz.c PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
 endif()
 
 if(WIN32)
@@ -362,6 +550,6 @@ transcribe_apply_warnings(transcribe)
 # (Sleef logf, ATen sum order) for the speaker-cache top-k; the compiler must not
 # fuse its separate multiplies/adds into FMAs. Clang also honors the in-source
 # `#pragma clang fp contract(off)`; GCC needs the flag.
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+if("nemotron3_diar" IN_LIST _transcribe_enabled_models AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(arch/nemotron3_diar/stream.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
