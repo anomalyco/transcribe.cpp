@@ -350,7 +350,28 @@ void * ggml_aligned_malloc(size_t size) {
 #endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
-    return _aligned_malloc(size, alignment);
+    // transcribe.cpp patch: match the POSIX branch by guarding size == 0 and
+    // logging the failure reason and requested size when _aligned_malloc fails.
+    if (size == 0) {
+        GGML_LOG_WARN("Behavior may be unexpected when allocating 0 bytes for ggml_aligned_malloc!\n");
+        return NULL;
+    }
+    void * aligned_memory = _aligned_malloc(size, alignment);
+    if (aligned_memory == NULL) {
+        const int err = errno;
+        const char * error_desc = "unknown allocation error";
+        switch (err) {
+            case EINVAL:
+                error_desc = "invalid alignment value";
+                break;
+            case ENOMEM:
+                error_desc = "insufficient memory";
+                break;
+        }
+        GGML_LOG_ERROR("%s: %s (errno=%d, attempted to allocate %6.2f MB)\n",
+                       __func__, error_desc, err, size/(1024.0*1024.0));
+    }
+    return aligned_memory;
 #else
     if (size == 0) {
         GGML_LOG_WARN("Behavior may be unexpected when allocating 0 bytes for ggml_aligned_malloc!\n");
@@ -1638,14 +1659,26 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
 
     ggml_critical_section_end();
 
-    struct ggml_context * ctx = GGML_MALLOC(sizeof(struct ggml_context));
-
     // allow to call ggml_init with 0 size
     if (params.mem_size == 0) {
         params.mem_size = GGML_MEM_ALIGN;
     }
 
+    // transcribe.cpp patch: guard GGML_PAD overflow and return NULL on
+    // allocation failure instead of aborting the host process, so callers can
+    // report an error (e.g. TRANSCRIBE_ERR_OOM).
+    if (!params.mem_buffer && params.mem_size > SIZE_MAX - (GGML_MEM_ALIGN - 1)) {
+        GGML_LOG_ERROR("%s: mem_size overflow (%zu bytes)\n", __func__, params.mem_size);
+        return NULL;
+    }
+
     const size_t mem_size = params.mem_buffer ? params.mem_size : GGML_PAD(params.mem_size, GGML_MEM_ALIGN);
+
+    struct ggml_context * ctx = malloc(sizeof(struct ggml_context));
+    if (ctx == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate ggml_context (%zu bytes)\n", __func__, sizeof(struct ggml_context));
+        return NULL;
+    }
 
     *ctx = (struct ggml_context) {
         /*.mem_size           =*/ mem_size,
@@ -1657,7 +1690,11 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.objects_end        =*/ NULL,
     };
 
-    GGML_ASSERT(ctx->mem_buffer != NULL);
+    if (ctx->mem_buffer == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate mem_buffer (%6.2f MB)\n", __func__, mem_size/(1024.0*1024.0));
+        GGML_FREE(ctx);
+        return NULL;
+    }
 
     GGML_ASSERT_ALIGNED(ctx->mem_buffer);
 

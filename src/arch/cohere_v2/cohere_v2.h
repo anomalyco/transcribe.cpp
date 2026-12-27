@@ -101,13 +101,22 @@ struct CohereV2Model final : public transcribe_model {
     ~CohereV2Model() override;
 };
 
+// Power-of-two ggml_backend_sched_new graph_size covering g's nodes plus an
+// upper bound on its leaf and view_src tensors, with 2x headroom (min 4096).
+size_t sched_graph_size_for(ggml_cgraph * g);
+
 struct CohereV2Session final : public transcribe_session {
     std::vector<float>                    mel_buf;
     // Decoder caches, reused across runs / chunks (index = batch stream).
     std::vector<std::unique_ptr<KvCache>> caches;
+    // graph_size passed to the current `sched` (0 when `sched` is null).
+    size_t                                sched_graph_size = 0;
 
     CohereV2Session() = default;
     ~CohereV2Session() override;
+
+  protected:
+    void on_scratch_released() noexcept override { sched_graph_size = 0; }
 };
 
 }  // namespace transcribe::cohere_v2

@@ -88,6 +88,43 @@ CohereV2Session::~CohereV2Session() {
     caches.clear();  // frees the KV buffers before the base frees sched / compute_ctx
 }
 
+size_t sched_graph_size_for(ggml_cgraph * g) {
+    constexpr size_t kMinGraphSize = 4096;
+    size_t           n_nodes       = 0;
+    size_t           n_leaf_refs   = 0;
+    if (g != nullptr) {
+        const int nn = ggml_graph_n_nodes(g);
+        n_nodes      = nn > 0 ? static_cast<size_t>(nn) : 0;
+        for (int i = 0; i < nn; ++i) {
+            const ggml_tensor * node = ggml_graph_node(g, i);
+            if (node == nullptr) {
+                continue;
+            }
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                const ggml_tensor * src = node->src[j];
+                if (src != nullptr && src->op == GGML_OP_NONE) {
+                    ++n_leaf_refs;
+                    if (src->view_src != nullptr) {
+                        ++n_leaf_refs;
+                    }
+                }
+            }
+            if (node->view_src != nullptr && node->view_src != node->src[0] && node->view_src->op == GGML_OP_NONE) {
+                ++n_leaf_refs;
+            }
+        }
+    }
+    // 2x headroom keeps ggml_backend_sched's open-addressing hash_set at or
+    // below 0.5 load factor while staying strictly above n_nodes + n_leafs.
+    const size_t total  = n_nodes + n_leaf_refs;
+    const size_t target = total > SIZE_MAX / 2 ? SIZE_MAX : std::max(kMinGraphSize, total * 2);
+    size_t       cap    = kMinGraphSize;
+    while (cap < target && cap <= SIZE_MAX / 2) {
+        cap *= 2;
+    }
+    return std::max(cap, target);
+}
+
 namespace {
 
 constexpr const char * kTag = "cohere_v2";
@@ -631,14 +668,25 @@ transcribe_status new_compute_ctx(CohereV2Session * s, size_t n_tensors, size_t 
     return s->compute_ctx != nullptr ? TRANSCRIBE_OK : TRANSCRIBE_ERR_OOM;
 }
 
-transcribe_status ensure_sched(CohereV2Session * s, CohereV2Model * m) {
+// Size the scheduler from the actual graph instead of hardcoding 32768:
+// ggml_backend_sched_new allocates ~20 KiB of host context_buffer per slot
+// (~662 MiB total at 32768 vs ~165 MiB at 8192), which Windows commits up
+// front on every offline transcribe_run after ScratchReleaseGuard frees it.
+transcribe_status ensure_sched(CohereV2Session * s, CohereV2Model * m, ggml_cgraph * g) {
+    const size_t want = sched_graph_size_for(g);
+    if (s->sched != nullptr && s->sched_graph_size < want) {
+        transcribe::safe_sched_free(s->sched);
+        s->sched            = nullptr;
+        s->sched_graph_size = 0;
+    }
     if (s->sched == nullptr) {
         s->sched = ggml_backend_sched_new(m->plan.scheduler_list.data(), nullptr,
-                                          static_cast<int>(m->plan.scheduler_list.size()), 32768, false, true);
+                                          static_cast<int>(m->plan.scheduler_list.size()), want, false, true);
         if (s->sched == nullptr) {
-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: ggml_backend_sched_new failed", kTag);
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: ggml_backend_sched_new failed (graph_size=%zu)", kTag, want);
             return TRANSCRIBE_ERR_BACKEND;
         }
+        s->sched_graph_size = want;
     }
     transcribe::configure_sched_n_threads(s->sched, s->n_threads);
     return TRANSCRIBE_OK;
@@ -648,6 +696,9 @@ transcribe_status alloc_and_compute(CohereV2Session *             s,
                                     ggml_cgraph *                 g,
                                     const std::function<void()> & fill,
                                     const char *                  what) {
+    if (const auto st = ensure_sched(s, static_cast<CohereV2Model *>(s->model), g); st != TRANSCRIBE_OK) {
+        return st;
+    }
     ggml_backend_sched_reset(s->sched);
     if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(s->sched, g, kTag)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s graph allocation failed (out of memory)", kTag, what);
@@ -787,7 +838,7 @@ transcribe_status encode_piece(CohereV2Session *     s,
                 "%s: %d encoder frames exceed the trained %d (max_position_embeddings); proceeding (RoPE, soft window)",
                 kTag, eg.T_full, hp.enc_max_pos);
     }
-    if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
+    if (const auto st = ensure_sched(s, m, eg.graph); st != TRANSCRIBE_OK) {
         return st;
     }
     std::vector<float> cos_tab, sin_tab;
@@ -896,9 +947,6 @@ transcribe_status decode_streams(CohereV2Session *                    s,
     const bool                   single = (B == 1);
     outs.assign(B, StreamOut{});
 
-    if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
-        return st;
-    }
     // Default decoder flash-attention off on CPU (reference-dtype parity path)
     // and on Metal: at n_q == 1 with short KV (<=512), ggml-metal's fa_vec
     // kernel splits across nwg=32 with a reduce pass and runs
@@ -1047,6 +1095,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 }
                 sg        = build_decode_graph(s->compute_ctx, m->weights, hp, act, opt);
                 sg_active = active;
+                if (const auto st = ensure_sched(s, m, sg.graph); st != TRANSCRIBE_OK) {
+                    return st;
+                }
                 ggml_backend_sched_reset(s->sched);
                 if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(s->sched, sg.graph, kTag)) {
                     log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: decode step graph allocation failed (out of memory)",
@@ -1071,6 +1122,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 }
                 if (new_compute_ctx(s, 65536, 16384) == TRANSCRIBE_OK) {
                     DecodeGraph wg = build_decode_graph(s->compute_ctx, m->weights, hp, worst, opt);
+                    if (const auto st = ensure_sched(s, m, wg.graph); st != TRANSCRIBE_OK) {
+                        return st;
+                    }
                     ggml_backend_sched_reset(s->sched);
                     ggml_backend_sched_reserve(s->sched, wg.graph);
                 }

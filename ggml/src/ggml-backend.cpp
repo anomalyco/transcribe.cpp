@@ -2385,7 +2385,42 @@ ggml_backend_sched_t ggml_backend_sched_new(
     GGML_ASSERT(n_backends <= GGML_SCHED_MAX_BACKENDS);
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
 
+    // transcribe.cpp patch: guard against size_t overflow and return NULL when
+    // any scheduler allocation fails, instead of returning a scheduler with a
+    // NULL context_buffer that later aborts in ggml_backend_sched_split_graph.
+    // Also keep hash_set.size within INT_MAX because reserve/alloc cast it to int.
+    const size_t split_tensors_per_node = (size_t) GGML_SCHED_MAX_SPLIT_INPUTS * 2;
+    const size_t ctx_bytes_per_node     = split_tensors_per_node * sizeof(struct ggml_tensor);
+    const int    n_copies               = parallel ? GGML_SCHED_MAX_COPIES : 1;
+    if (graph_size > (size_t) INT_MAX ||
+        graph_size > (SIZE_MAX / 2) / ctx_bytes_per_node ||
+        ggml_hash_size(graph_size) > (size_t) INT_MAX) {
+        GGML_LOG_ERROR("%s: graph_size %zu is too large\n", __func__, graph_size);
+        return NULL;
+    }
+
+    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
+    const size_t nodes_size            = graph_size + ggml_sched_max_splits * split_tensors_per_node;
+    const size_t split_ctx_bytes       = ggml_sched_max_splits * ctx_bytes_per_node;
+    const size_t graph_overhead        = ggml_graph_overhead_custom(graph_size, false);
+    if (graph_overhead > SIZE_MAX - split_ctx_bytes) {
+        GGML_LOG_ERROR("%s: context_buffer_size overflow for graph_size=%zu\n", __func__, graph_size);
+        return NULL;
+    }
+    const size_t context_buffer_size = split_ctx_bytes + graph_overhead;
+
+    const size_t hash_size        = ggml_hash_size(graph_size);
+    const size_t hv_copies_stride = (size_t) n_backends * (size_t) n_copies * sizeof(struct ggml_tensor *);
+    if (hash_size > SIZE_MAX / hv_copies_stride) {
+        GGML_LOG_ERROR("%s: hash table size overflow for graph_size=%zu\n", __func__, graph_size);
+        return NULL;
+    }
+
     struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
+    if (sched == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate scheduler (%zu bytes)\n", __func__, sizeof(struct ggml_backend_sched));
+        return NULL;
+    }
 
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
@@ -2398,34 +2433,53 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
 
     sched->n_backends = n_backends;
-    sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
+    sched->n_copies = n_copies;
 
-    // initialize hash table
-    // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
-    sched->hash_set    = ggml_hash_set_new(graph_size);
-    sched->hv_tensor_backend_ids   = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
-    sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
-    sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+    // Allocate the large buffers before ggml_hash_set_new (which uses aborting
+    // GGML_MALLOC/GGML_CALLOC) so OOM unwinds cleanly via ggml_backend_sched_free.
+    sched->graph_size      = 0;
+    sched->prev_graph_size = 0;
 
-    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
+    sched->context_buffer_size = context_buffer_size;
+    sched->context_buffer = (char *) malloc(sched->context_buffer_size);
+
     sched->node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
     sched->leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->leaf_backend_ids[0]));
     sched->prev_node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_node_backend_ids[0]));
     sched->prev_leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_leaf_backend_ids[0]));
 
-    sched->graph_size      = 0;
-    sched->prev_graph_size = 0;
-
-    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
-    sched->context_buffer = (char *) malloc(sched->context_buffer_size);
-
     const int initial_splits_capacity = 16;
     sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
-    sched->splits_capacity = initial_splits_capacity;
+    sched->splits_capacity = sched->splits != NULL ? initial_splits_capacity : 0;
 
     sched->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
     sched->graph_inputs = (struct ggml_tensor **) calloc(sched->graph_inputs_capacity, sizeof(struct ggml_tensor *));
+
+    const bool ids_ok = nodes_size == 0 ||
+        (sched->node_backend_ids != NULL &&
+         sched->leaf_backend_ids != NULL &&
+         sched->prev_node_backend_ids != NULL &&
+         sched->prev_leaf_backend_ids != NULL);
+    if (sched->context_buffer == NULL || !ids_ok || sched->splits == NULL || sched->graph_inputs == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate scheduler buffers for graph_size=%zu (context_buffer %.2f MB)\n",
+                       __func__, graph_size, sched->context_buffer_size / (1024.0 * 1024.0));
+        ggml_backend_sched_free(sched);
+        return NULL;
+    }
+
+    // initialize hash table
+    // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
+    sched->hv_tensor_backend_ids   = (int *) malloc(hash_size * sizeof(sched->hv_tensor_backend_ids[0]));
+    sched->hv_tensor_copies        = (ggml_tensor **) malloc(hash_size * hv_copies_stride);
+    sched->hv_tensor_requires_copy = (bool *) malloc(hash_size * sizeof(sched->hv_tensor_requires_copy[0]));
+    if (sched->hv_tensor_backend_ids == NULL ||
+        sched->hv_tensor_copies == NULL ||
+        sched->hv_tensor_requires_copy == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate scheduler hash tables for graph_size=%zu\n", __func__, graph_size);
+        ggml_backend_sched_free(sched);
+        return NULL;
+    }
+    sched->hash_set = ggml_hash_set_new(graph_size);
 
     for (int b = 0; b < n_backends; b++) {
         sched->backends[b] = backends[b];

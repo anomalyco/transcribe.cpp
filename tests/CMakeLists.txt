@@ -618,6 +618,23 @@ add_test(NAME transcribe_lint_teardown
         -P ${CMAKE_CURRENT_SOURCE_DIR}/lint_teardown.cmake)
 
 # -----------------------------------------------------------------------------
+# ggml_init / ggml_backend_sched_new OOM & overflow + cohere_v2 sched sizing
+# -----------------------------------------------------------------------------
+
+add_executable(transcribe_ggml_oom_unit
+    ggml_oom_unit.cpp)
+
+target_link_libraries(transcribe_ggml_oom_unit PRIVATE transcribe ggml)
+
+target_include_directories(transcribe_ggml_oom_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+
+transcribe_apply_warnings(transcribe_ggml_oom_unit)
+
+add_test(NAME transcribe_ggml_oom_unit
+    COMMAND transcribe_ggml_oom_unit)
+
+# -----------------------------------------------------------------------------
 # Threadpool barrier under CPU oversubscription (regression for the MSVC
 # non-OpenMP ggml_barrier livelock; see ggml-cpu.c ggml_thread_yield)
 # -----------------------------------------------------------------------------
@@ -1083,6 +1100,10 @@ if(TRANSCRIBE_UV)
     transcribe_apply_warnings(transcribe_metadata_only_unit)
     add_dependencies(transcribe_metadata_only_unit fixtures)
     add_test(NAME transcribe_metadata_only_unit COMMAND transcribe_metadata_only_unit)
+
+    target_compile_definitions(transcribe_ggml_oom_unit PRIVATE
+        "TRANSCRIBE_TEST_FIXTURES_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/fixtures\"")
+    add_dependencies(transcribe_ggml_oom_unit fixtures)
 endif()
 
 # -----------------------------------------------------------------------------
