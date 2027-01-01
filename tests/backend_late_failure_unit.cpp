@@ -15,9 +15,9 @@
 
 namespace {
 
-int  g_failures    = 0;
-bool g_fail_next   = false;
-bool g_has_error   = false;
+int  g_failures  = 0;
+bool g_fail_next = false;
+bool g_has_error = false;
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
