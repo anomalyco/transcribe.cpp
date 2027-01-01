@@ -592,10 +592,15 @@ enum ggml_status ggml_backend_graph_plan_compute(ggml_backend_t backend, ggml_ba
     return backend->iface.graph_plan_compute(backend, plan);
 }
 
+// an async backend can accept a graph and fail while running it, call after synchronize
+static enum ggml_status ggml_backend_get_status(ggml_backend_t backend) {
+    return backend->iface.get_status ? backend->iface.get_status(backend) : GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
     ggml_backend_synchronize(backend);
-    return err;
+    return err == GGML_STATUS_SUCCESS ? ggml_backend_get_status(backend) : err;
 }
 
 enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -2167,6 +2172,9 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
     ggml_backend_sched_synchronize(sched);
+    for (int i = 0; i < sched->n_backends && err == GGML_STATUS_SUCCESS; i++) {
+        err = ggml_backend_get_status(sched->backends[i]);
+    }
     return err;
 }
 

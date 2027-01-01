@@ -313,6 +313,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
     }
 }
 
+enum ggml_status ggml_metal_get_status(ggml_metal_t ctx) {
+    return ctx->has_error ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
+}
+
 static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
     if (!t) {
         return (struct ggml_metal_buffer_id) { nil, 0 };
