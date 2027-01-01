@@ -1,0 +1,100 @@
+diff --git a/src/ggml-backend-impl.h b/src/ggml-backend-impl.h
+index dc7367d..3ae3517 100644
+--- a/src/ggml-backend-impl.h
++++ b/src/ggml-backend-impl.h
+@@ -154,6 +154,10 @@ extern "C" {
+ 
+         // (optional) sort/optimize the nodes in the graph
+         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
++
++        // (optional) status of the work completed by the last synchronize
++        // for backends that only learn that a graph failed after graph_compute has returned
++        enum ggml_status          (*get_status)        (ggml_backend_t backend);
+     };
+ 
+     struct ggml_backend {
+diff --git a/src/ggml-backend.cpp b/src/ggml-backend.cpp
+index 5bdade6..282acf5 100644
+--- a/src/ggml-backend.cpp
++++ b/src/ggml-backend.cpp
+@@ -592,10 +592,15 @@ enum ggml_status ggml_backend_graph_plan_compute(ggml_backend_t backend, ggml_ba
+     return backend->iface.graph_plan_compute(backend, plan);
+ }
+ 
++// an async backend can accept a graph and fail while running it, call after synchronize
++static enum ggml_status ggml_backend_get_status(ggml_backend_t backend) {
++    return backend->iface.get_status ? backend->iface.get_status(backend) : GGML_STATUS_SUCCESS;
++}
++
+ enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
+     ggml_backend_synchronize(backend);
+-    return err;
++    return err == GGML_STATUS_SUCCESS ? ggml_backend_get_status(backend) : err;
+ }
+ 
+ enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+@@ -2167,6 +2172,9 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
+     ggml_backend_sched_synchronize(sched);
++    for (int i = 0; i < sched->n_backends && err == GGML_STATUS_SUCCESS; i++) {
++        err = ggml_backend_get_status(sched->backends[i]);
++    }
+     return err;
+ }
+ 
+diff --git a/src/ggml-metal/ggml-metal-context.h b/src/ggml-metal/ggml-metal-context.h
+index b538b1a..6ab3873 100644
+--- a/src/ggml-metal/ggml-metal-context.h
++++ b/src/ggml-metal/ggml-metal-context.h
+@@ -19,6 +19,9 @@ const char * ggml_metal_get_name(ggml_metal_t ctx);
+ 
+ void ggml_metal_synchronize(ggml_metal_t ctx);
+ 
++// GGML_STATUS_FAILED once a command buffer has failed, command buffers are checked in ggml_metal_synchronize
++enum ggml_status ggml_metal_get_status(ggml_metal_t ctx);
++
+ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
+ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
+diff --git a/src/ggml-metal/ggml-metal-context.m b/src/ggml-metal/ggml-metal-context.m
+index e906466..994666d 100644
+--- a/src/ggml-metal/ggml-metal-context.m
++++ b/src/ggml-metal/ggml-metal-context.m
+@@ -313,6 +313,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+     }
+ }
+ 
++enum ggml_status ggml_metal_get_status(ggml_metal_t ctx) {
++    return ctx->has_error ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
++}
++
+ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
+     if (!t) {
+         return (struct ggml_metal_buffer_id) { nil, 0 };
+diff --git a/src/ggml-metal/ggml-metal.cpp b/src/ggml-metal/ggml-metal.cpp
+index 9e4d970..fcc348f 100644
+--- a/src/ggml-metal/ggml-metal.cpp
++++ b/src/ggml-metal/ggml-metal.cpp
+@@ -514,6 +514,12 @@ static void ggml_backend_metal_synchronize(ggml_backend_t backend) {
+     ggml_metal_synchronize(ctx);
+ }
+ 
++static enum ggml_status ggml_backend_metal_get_status(ggml_backend_t backend) {
++    ggml_metal_t ctx = (ggml_metal_t)backend->context;
++
++    return ggml_metal_get_status(ctx);
++}
++
+ static void ggml_backend_metal_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_metal_t ctx = (ggml_metal_t)backend->context;
+ 
+@@ -604,6 +610,7 @@ static ggml_backend_i ggml_backend_metal_i = {
+     /* .event_record            = */ ggml_backend_metal_event_record,
+     /* .event_wait              = */ ggml_backend_metal_event_wait,
+     /* .graph_optimize          = */ ggml_backend_metal_graph_optimize,
++    /* .get_status              = */ ggml_backend_metal_get_status,
+ };
+ 
+ static ggml_guid_t ggml_backend_metal_guid(void) {

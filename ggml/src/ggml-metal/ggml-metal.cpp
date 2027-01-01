@@ -514,6 +514,12 @@ static void ggml_backend_metal_synchronize(ggml_backend_t backend) {
     ggml_metal_synchronize(ctx);
 }
 
+static enum ggml_status ggml_backend_metal_get_status(ggml_backend_t backend) {
+    ggml_metal_t ctx = (ggml_metal_t)backend->context;
+
+    return ggml_metal_get_status(ctx);
+}
+
 static void ggml_backend_metal_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
@@ -604,6 +610,7 @@ static ggml_backend_i ggml_backend_metal_i = {
     /* .event_record            = */ ggml_backend_metal_event_record,
     /* .event_wait              = */ ggml_backend_metal_event_wait,
     /* .graph_optimize          = */ ggml_backend_metal_graph_optimize,
+    /* .get_status              = */ ggml_backend_metal_get_status,
 };
 
 static ggml_guid_t ggml_backend_metal_guid(void) {

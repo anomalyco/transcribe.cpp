@@ -154,6 +154,10 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // (optional) status of the work completed by the last synchronize
+        // for backends that only learn that a graph failed after graph_compute has returned
+        enum ggml_status          (*get_status)        (ggml_backend_t backend);
     };
 
     struct ggml_backend {

@@ -169,6 +169,22 @@ transcribe_apply_warnings(transcribe_backend_init_unit)
 add_test(NAME transcribe_backend_init_unit
     COMMAND transcribe_backend_init_unit)
 
+# A graph that fails after graph_compute has returned must be reported as failed.
+# Uses the ggml-internal backend interface to fake the failure on the CPU backend.
+
+add_executable(transcribe_backend_late_failure_unit
+    backend_late_failure_unit.cpp)
+
+target_link_libraries(transcribe_backend_late_failure_unit PRIVATE transcribe ggml)
+
+target_include_directories(transcribe_backend_late_failure_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/ggml/src)
+
+transcribe_apply_warnings(transcribe_backend_late_failure_unit)
+
+add_test(NAME transcribe_backend_late_failure_unit
+    COMMAND transcribe_backend_late_failure_unit)
+
 # -----------------------------------------------------------------------------
 # Parakeet chunked_limited_with_rc attention mask unit test
 # -----------------------------------------------------------------------------
